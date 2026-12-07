@@ -1,0 +1,352 @@
+# AccessTerm for Windows
+
+AccessTerm is a terminal built for screen reader users: NVDA, JAWS and Narrator. It is the
+Windows version of the Mac app of the same name, rebuilt on Windows' own pseudo console
+(ConPTY), its own text controls and its own screen reader interfaces.
+
+A normal terminal is one big grid of text that a screen reader has to review, and everything --
+what you typed and what the computer printed -- lives in that one grid. AccessTerm splits it
+up: output is a plain, read-only text area you arrow through, and there is a separate, real
+edit field at the bottom for typing. Both are standard Windows controls, so your screen reader
+reads them the way it reads any text.
+
+It needs Windows 10 version 1809 or later; Windows 11 is recommended (command blocks and Tab
+completion rely on escape sequences that Windows 11's console host passes through).
+
+## What the window looks like
+
+Three areas, top to bottom. Ctrl+1, Ctrl+3 and Ctrl+2 move between them from anywhere, and
+Tab moves through them in order from the transcript.
+
+1. **Transcript** (a read-only multi-line text field). Everything that has been printed, one
+   line per logical line. Long lines that wrapped on screen are joined back into a single line,
+   and the text does not wrap in the field either, so Up and Down always move one whole line.
+   Read it with the arrow keys as you would any document -- no review cursor, no interaction
+   mode. When a program repaints a line it already printed, that line is rewritten where it is
+   instead of appearing twice. Either way, your caret stays on the text it was on.
+2. **Current line** (read-only). The line the program has not finished printing yet: usually
+   the shell prompt, a half-printed line, a progress indicator, or a program's question.
+3. **Command line** (an ordinary edit field). Type here and press Enter to send. Everything a
+   Windows edit field does works: the caret, Ctrl+arrows by word, Shift to select, Ctrl+Z,
+   Ctrl+Backspace, accented characters and input methods. Your screen reader reads it with its
+   own typing echo and caret settings.
+
+Typing a character while the transcript has focus puts it on the command line and moves you
+there, so you can start typing a command from anywhere.
+
+## Windows and tabs
+
+File > New Window (Ctrl+Shift+N) opens another terminal window; File > New Tab (Ctrl+Shift+T)
+opens another terminal in this window, as a tab. Ctrl+Tab and Ctrl+Shift+Tab switch tabs.
+Ctrl+Shift+W closes the tab, and Alt+F4 the window -- each asks first if a program is running
+in it; a shell sitting at its prompt closes without a word.
+
+Each terminal is separate: its own shell, transcript and command blocks. Only the tab in front,
+in the window in front, speaks. A build running in a background tab writes to its transcript in
+silence; switch to it and read to catch up. The one thing a background terminal says out loud
+is its bell, and it names the tab it rang in: "Attention in claude".
+
+## Keyboard shortcuts
+
+These are the defaults. Every one can be changed, or removed, in File > Settings > Key
+Bindings (see "Settings" below). Apart from Ctrl+V, they use Ctrl+Shift, Ctrl+digit or Alt:
+chords a terminal program hardly ever needs, so Ctrl+letter still means what it means to the
+shell and to programs.
+
+| Key | Action |
+| --- | --- |
+| Ctrl+Shift+N | New window |
+| Ctrl+Shift+T | New tab |
+| Ctrl+Shift+W | Close tab |
+| Ctrl+Tab, Ctrl+Shift+Tab | Next and previous tab |
+| Ctrl+1 | Focus the transcript, caret on the last command you ran |
+| Ctrl+2 | Focus the command line (or program input) |
+| Ctrl+3 | Focus the current line |
+| Ctrl+Shift+E | Go to the end of the transcript |
+| Alt+Up, Alt+Down | Previous and next command |
+| Ctrl+Shift+O | Copy the output of the command the caret is in |
+| Ctrl+Shift+C | Copy the entire transcript |
+| Ctrl+V | Paste |
+| Ctrl+Shift+F | Find in the transcript; then F3 and Shift+F3 in the transcript |
+| Ctrl+Shift+L | Speak the current line (the cursor line in a full-screen program) |
+| Ctrl+Shift+S | Toggle speaking of new output |
+| Ctrl+Shift+J, K, H | Read the line, word or character at the cursor |
+| Ctrl+Shift+R | Repeat the last announcement |
+| Ctrl+Shift+V | Review all the output as a web page, with commands and keyword lines as headings |
+| Alt+1 to Alt+0 | Speak the last line, the 2nd from the end, ... the 10th (blank lines and lines of only symbols skipped) |
+| Ctrl+, | Settings |
+| Ctrl+Shift+X | Interrupt: send Control-C from anywhere |
+
+### In the transcript
+
+- Arrows, Ctrl+arrows, Home, End, Ctrl+Home, Ctrl+End, Page Up and Page Down move the caret;
+  your screen reader reads what you move over. Shift extends the selection; Ctrl+A selects all
+  and Ctrl+C copies.
+- Ctrl+1 puts the caret at the start of the last command you ran, which is also the top of
+  its output.
+- Alt+Up and Alt+Down step between commands. Each stop lands on the command itself and speaks
+  it, plus its exit code if it failed: "git pul, exit code 1". From the middle of a
+  command's output, Alt+Up goes to the top of that command first.
+- Inside a command that holds a conversation of its own -- a Claude Code session -- the same
+  keys step between its turns, speaking each question. See "Turns inside a command" below.
+- New output only scrolls the view when the caret is already on the last line, so moving back
+  to re-read something holds your place, and Ctrl+Shift+E puts you back to following along.
+
+### In the command line
+
+- **Enter** sends the line. The text and the Enter are sent as two separate writes: programs
+  tell typing from pasting by how much arrives at once, and Claude Code treats anything over
+  about sixty characters as a paste.
+- **Up and Down** bring back earlier commands onto the command line, where they are read out
+  and can be edited before Enter. History comes from PowerShell's own history file plus what
+  you run here; past the newest entry you get back what you were typing. While a program is
+  running (a REPL, Claude Code), Up and Down go to that program instead.
+- **Tab** completes. What you have typed goes to PowerShell, it completes at your caret, and
+  the completed line comes back onto the command line. What is spoken is the word the
+  completion produced; when there are several possibilities they are listed: "Get-Ch, 12
+  possibilities: Get-ChildItem, Get-Character, ...".
+- **Ctrl+C** copies when text is selected, and otherwise sends Control-C (interrupt). **Ctrl+D**
+  and **Ctrl+L** go to the shell; **Ctrl+Z** on an empty line sends Control-Z (end of input on
+  Windows), and otherwise undoes. **Escape** and **Shift+Tab** go to the program (Escape
+  interrupts Claude Code; Shift+Tab cycles its modes).
+- **Ctrl+V** pastes. A single line is inserted for you to look at before it runs. A paste with
+  several lines is not flattened onto one -- line breaks carry meaning -- so it is saved as a
+  script and the command that runs it is put on the line instead; press Enter to run it, and
+  the transcript records exactly what ran.
+
+#### Vi-style editing of the command line
+
+Terminal > Vi-Style Command Line Editing (off by default, and remembered) makes the command line
+modal. Escape switches to normal mode and says "Normal mode"; i, a, I and A go back to insert
+mode. In normal mode, with an optional count: h l 0 ^ $ w b e W B E, f F t T and ; , to move;
+x X D, d c y with a motion (dd cc yy for the whole line), C s S Y, r, ~, p P, u and Ctrl+R; and
+k j for history, which here does bring the earlier command onto the line. Each move or edit is
+spoken. This applies only at PowerShell's own prompt; while a program runs, every key,
+Escape included, goes to it.
+
+## Programs that redraw the screen
+
+A terminal is really a grid, and plenty of programs treat it as one: they print something,
+move the cursor back up over it, and print it again with a word changed. Every line in the
+transcript remembers which screen rows it was built from, and when a program redraws those
+rows, the line is rewritten in place. A streamed reply reads as one line that grows, rather
+than one copy per frame.
+
+Clearing the screen (cls, Clear-Host, Ctrl+L) does not clear the transcript: it is a record,
+not a screen. Lines already there keep their text, and what comes next starts new lines.
+Edit > Clear Transcript empties it. So that a long session stays quick to move around in,
+the transcript also empties itself once it passes 100,000 characters, leaving a line that says
+so; File > Settings changes the limit or turns this off.
+
+## Command blocks
+
+The transcript is divided into blocks: a prompt, the command you typed, its output, and how it
+ended. Blocks are what Alt+Up and Alt+Down move between, what Ctrl+Shift+O copies the output
+of, and what Ctrl+1 lands on.
+
+You do not have to edit your PowerShell profile. AccessTerm starts PowerShell with your profile
+as usual and then loads a small integration script of its own (rewritten at every start in
+the shell folder beside accessterm.exe) that wraps whatever prompt your profile set up so it reports where
+each command starts and ends (the OSC 133 escape sequences), and its exit code. In terminals
+AccessTerm runs, it also turns on PSReadLine's screen reader mode and turns off its inline
+predictions, which would draw text after the cursor that you never typed. Nothing outside
+AccessTerm is changed, and the script runs under any execution policy without changing it.
+
+With the Command Prompt or WSL there are no markers, and the whole transcript is one block;
+everything still works, with one thing to work on.
+
+### Turns inside a command
+
+Claude Code marks the start of each turn and prints your question behind a "you:" label. Each
+becomes a block nested inside the claude command: Alt+Up and Alt+Down move between turns while
+the caret is inside the session, Ctrl+1 lands on the most recent question, and Ctrl+Shift+O
+copies that turn's answer.
+
+## What gets spoken
+
+- New output is spoken as soon as it appears, each batch queued behind the last. When output
+  floods in faster than it could be read (more than 30 lines in a second and a half), it is
+  gathered for a moment and only the newest 30 lines are spoken, cutting off the backlog, so
+  what you hear stays current. Everything is in the transcript.
+- In a program's menu that is not full screen (Claude Code's choices, for one), Up and Down
+  speak only the item that became selected -- the line that gained the marker, such as > or
+  ❯ -- not every line the program redrew. File > Settings turns this off.
+- Once you answer a program's question, it is not repeated when it becomes a line with your
+  answer after it, and it leaves the current line.
+- A line is only spoken when it says something new: blank lines are skipped, and a line
+  redrawn with the same text is not repeated.
+- Your own command coming back is not spoken: the shell prints what you typed, and you typed
+  it a moment ago. It is in the transcript, and Ctrl+1 still speaks it.
+- A command that fails has "exit code 1" (or whichever number) added to what it printed.
+- A program's question that waits on the same line -- "Your name:", "Overwrite? [y/N]" -- is
+  spoken when it appears. A yes/no prompt is told what Enter alone does: "Press Enter for no."
+- A bell speaks "Attention" plus the current line. Claude Code's screen reader mode rings it
+  when it wants your input.
+- Moving around the transcript and the command line is read by your screen reader itself, with
+  its own settings. AccessTerm speaks only what it does on your behalf: landing on a command,
+  recalling history, completing, and the like.
+
+Speech goes to NVDA through its controller client (and to a braille display as a flash
+message), to JAWS through its API, and to Narrator or any other screen reader as UI Automation
+notifications. Help > About says which is being used.
+
+## Reviewing output as a web page
+
+Terminal > Review Output (Ctrl+Shift+V) opens all of this terminal's output as a web page, which
+your screen reader reads in browse mode, the way the NVDA add-on Termview does:
+
+- Every command you ran is a heading, level 1 by default, and so is each turn of a Claude Code
+  session, so `1` (or `h`) jumps from one command to the next. Each has its own level, or Off,
+  in File > Settings > Output Review.
+- Lines a keyword matches are headings too: by default "error" and "failed" at level 2 and
+  "warning" at level 3. Press `2` to go through the errors. The elements list (NVDA+F7) lists
+  every heading.
+- Web and email addresses are links; Enter opens them in your browser or mail program.
+- Progress bars, spinners and the borders of tables and boxes are taken out, and a line that
+  was nothing but drawing is left out.
+- Everything else in browse mode works too: find (Ctrl+F in NVDA, Insert+F in JAWS), say all,
+  selecting and copying.
+
+The page opens with Copy, Refresh and Close buttons, then a summary: where the output came
+from, when, and how many lines and headings it has. Ctrl+Shift+C copies all of it, F5 refreshes
+it with the output as it is now, and Escape closes it and puts you back in the terminal. The
+window is kept, so Ctrl+Shift+V brings it back, refreshed. While a full-screen program has the
+screen, the page shows that screen.
+
+Keywords are in File > Settings > Review Keywords. Each has the text to look for, how it is
+matched (anywhere in the line, whole word only, wildcard with `*` and `?`, or a regular
+expression), a heading level from 1 to 6, and whether it is on. Matching ignores case. When
+several headings would apply to one line (a keyword in a command, say), the most prominent
+level wins. Restore Defaults brings back the three defaults. File > Settings > Output Review
+can also keep line drawing in, and leave blank lines out.
+
+The page needs the Microsoft Edge WebView2 runtime, which is part of Windows 11 and of current
+Windows 10.
+
+## Full-screen programs: vim, nano, less, edit, htop
+
+While a program owns the whole screen, the transcript shows its screen, and the command line
+becomes "Program input": every key goes straight to the program, encoded the way terminals
+encode it (arrows in whichever mode the program asked for, function keys, Ctrl and Alt
+chords). What is spoken follows the program's cursor:
+
+| What you do | What is spoken |
+| --- | --- |
+| Move one character | The character under the cursor (symbols by name) |
+| Move along the line (w, b, e, 0, $, f) | The word the cursor is on |
+| Change line (j, k, G, a search, scrolling) | The whole new line |
+| Edit at the cursor (x, r, dw) | The character or word now under the cursor |
+| Change mode | "Insert mode", "Normal mode" (when vim shows its mode) |
+| A message on the last row | The message |
+| Start a command or search | "Command", "Search forward", "Search backward" |
+| Type in insert mode | Nothing: your screen reader's typing echo covers it |
+
+Terminal > Full-Screen Programs holds the settings, remembered between launches: Track the
+Cursor (off brings back plain row-by-row speech), Speak All Symbols, Speak the Bell (off by
+default: editors ring it at every edge), Indentation (spoken as "indent 4", as tones, or not
+at all) and Count Repeated Symbols ("50 hash"). Ctrl+Shift+J, K and H read the line, word and
+character at the cursor again; Ctrl+Shift+R repeats the last announcement.
+
+Alt with a letter goes to the program as Meta (nano's M-U), so in a full-screen program use F10
+or Alt on its own to reach the menus. A paste (Ctrl+V) goes straight to the program, marked as
+a paste when it asked for that, so vim's autoindent stays out of the way. That means Ctrl+V is
+not sent to the program itself (vim's block selection, nano's next page); if you need it, give
+Paste another key in Key Bindings.
+
+## Settings applied automatically
+
+The shell starts in your home folder with these set, so tools that know how to be screen
+reader friendly behave that way: CLAUDE_AX_SCREEN_READER=1 (Claude Code's screen reader
+mode), GH_ACCESSIBLE_PROMPTER=1, GH_ACCESSIBLE_COLORS=1 and GH_SPINNER_DISABLED=1 (GitHub
+CLI), TERM_PROGRAM=AccessTerm and COLORTERM=truecolor.
+
+Terminal > Shell chooses the shell for new tabs and windows: PowerShell 7 if it is installed
+(the default), Windows PowerShell, Command Prompt, or WSL. Terminal > Show Colors turns the
+colours programs ask for on and off; they are decoration only and never change what is read.
+
+## Settings
+
+File > Settings (Ctrl+,) holds every remembered setting, in tabs; Ctrl+Tab and Ctrl+Shift+Tab
+move between them. Nothing changes until OK.
+
+- **General**: the shell for new tabs, vi-style editing, colours, reading only the selected item
+  in a program's menu, and clearing the transcript when it passes a number of characters.
+- **Full-Screen Programs**: tracking the cursor, speaking all symbols, the bell, indentation,
+  and counting repeated symbols.
+- **Output Review**: the heading level of commands, and of turns inside a command (each can be
+  Off), removing line drawing, and keeping blank lines.
+- **Review Keywords**: the keywords that make lines headings. Add, Edit (or Enter on one),
+  Remove, Restore defaults, Import and Export. Import opens NVDA's settings folder, where
+  Termview keeps termview-keywords.json, and reads that file or any exported one; it then asks
+  whether to add the keywords (one you already have takes the imported level) or replace yours
+  with them. A regular expression using what only Python's have (looking behind or ahead, back
+  references) is left out, and you are told which. Export writes Termview's format, so the
+  same file works in Termview too.
+- **Key Bindings**: every command and its key. Select one and press Change (or Enter): tick
+  Ctrl, Alt and Shift and pick the key from a list, so no key has to be pressed and nothing
+  your screen reader catches gets in the way. A key that types needs Ctrl or Alt. If the key
+  already belongs to another command, you are asked whether to move it. Remove Key leaves a
+  command without one; Reset to Default and Reset All undo changes.
+
+### Portable
+
+AccessTerm is portable: it keeps everything it writes in its own folder, beside
+accessterm.exe -- settings.json, the PowerShell integration script (shell), and the output
+review's browser cache (webview). Copy the folder to another machine or a USB stick and it
+comes with its settings, and two copies in two folders keep separate settings. Nothing is
+written to the registry. Only when its folder cannot be written to (under Program Files, for
+one) does it use %APPDATA%\AccessTerm instead; settings saved there by an earlier version are
+brought into the folder the first time.
+
+`accessterm --import-keywords <file>` adds a keyword file's keywords to that copy's settings
+from the command line (`--replace` to replace them), and lists the result.
+
+## Installing a build
+
+`.\deploy.ps1` builds a release and copies accessterm.exe, nvdaControllerClient.dll, this
+README and the licence to %USERPROFILE%\stuff\software\accessterm. `-NoBuild` copies the
+last build; `-Destination <folder>` copies somewhere else. Close AccessTerm running from there
+first: Windows will not replace a running program.
+
+## Diagnostics
+
+- ACCESSTERM_LOG=<file> appends every byte read from the terminal to that file, exactly as it
+  arrived; ACCESSTERM_HEXLOG=<file> (or <log>.hex) records both directions in hex, with times.
+- ACCESSTERM_SPEECH_LOG=<file> writes announcements to that file instead of speaking them.
+- `accessterm --replay <file>` runs a raw log through the transcript and prints the result.
+- `accessterm --selftest` runs your shell through the whole pipeline without a window, types a
+  few commands into it, and prints the transcript, the command blocks and what would be said.
+- ACCESSTERM_SELFTEST_SETTINGS=<file> opens File > Settings, writes every control on every tab
+  to that file, and cancels it.
+- ACCESSTERM_SELFTEST_REVIEW=<file> opens the output review on sample output, writes what the
+  page holds (headings, links) and whether its buttons reach the app to that file, and quits.
+
+## Building
+
+You need Rust (stable, MSVC toolchain), Visual Studio's C++ build tools, CMake and LLVM (for
+libclang). Then:
+
+```
+set LIBCLANG_PATH=C:\Program Files\LLVM\bin
+cargo build --release
+```
+
+The first build compiles wxWidgets and takes a while. The program is
+target\release\accessterm.exe; keep nvdaControllerClient.dll next to it (the build copies it
+there) for NVDA speech.
+
+## Known limitations
+
+- The terminal is a fixed 160 columns by 50 rows.
+- After the transcript reaches several million characters it keeps growing, but slowly; restart
+  for a fresh one.
+- An emoji typed on the command line is drawn by the console host as blanks in the echoed
+  command, so the command recorded for that block shows blanks there; the command itself runs
+  correctly.
+
+## Credits
+
+AccessTerm for the Mac is by allisonfm85, with cursor-aware speech for full-screen programs,
+the re-read commands, bracketed paste, tmux support and vi-style editing contributed by
+saxomagic. NVDA's controller client is by NV Access, under the LGPL 2.1 (see
+vendor\nvda\license.txt).

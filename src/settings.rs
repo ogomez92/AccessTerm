@@ -1,0 +1,127 @@
+//! The settings remembered between launches, in settings.json beside accessterm.exe (see app_data_dir). Every
+//! other setting (Speak Output, for one) is per launch, as on the Mac.
+
+use std::cell::RefCell;
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+use crate::narrator::Indentation;
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// Narrate full-screen programs by cursor position. Off, they are spoken as rows change.
+    pub track_cursor: bool,
+    /// Say every symbol by name when announcing the cursor, for programming.
+    pub speak_symbols: bool,
+    /// Say "Attention" for the bell in a full-screen program.
+    pub speak_bell_in_full_screen: bool,
+    pub indentation: Indentation,
+    /// A run of this many identical symbols or more is said as a count. 0 is off.
+    pub repeat_threshold: usize,
+    /// vi-style modal editing on the command line.
+    pub vi_command_line: bool,
+    /// Draw the colours programs ask for in the transcript.
+    pub show_colors: bool,
+    /// The shell to start: "pwsh", "powershell", "cmd", or a full command line.
+    pub shell: String,
+    /// Empty the transcript when it grows past `auto_clear_limit` characters.
+    pub auto_clear: bool,
+    pub auto_clear_limit: usize,
+    /// In a program that is not full screen, Up and Down through a menu say only the item
+    /// that became selected, not every line the program redrew.
+    pub track_selection: bool,
+    /// Lines these match become headings in the output review.
+    pub keywords: Vec<crate::review::Keyword>,
+    /// Take progress bars and line drawing out of the output review.
+    pub review_strip_drawing: bool,
+    pub review_keep_blank_lines: bool,
+    /// The heading level commands become in the output review; 0 for none.
+    pub review_command_level: u8,
+    /// The heading level a turn inside a command (a Claude Code question) becomes; 0 for none.
+    pub review_turn_level: u8,
+    /// Shortcuts changed from their defaults, by command name; empty for none.
+    pub key_bindings: std::collections::BTreeMap<String, String>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            track_cursor: true,
+            speak_symbols: true,
+            speak_bell_in_full_screen: false,
+            indentation: Indentation::Spoken,
+            repeat_threshold: 4,
+            vi_command_line: false,
+            show_colors: true,
+            shell: String::new(),
+            auto_clear: true,
+            auto_clear_limit: 100_000,
+            track_selection: true,
+            keywords: crate::review::default_keywords(),
+            review_strip_drawing: true,
+            review_keep_blank_lines: true,
+            review_command_level: 1,
+            review_turn_level: 1,
+            key_bindings: std::collections::BTreeMap::new(),
+        }
+    }
+}
+
+/// Where AccessTerm keeps what it writes: beside accessterm.exe, so the folder is the whole
+/// program and its settings, and can be copied or carried anywhere (portable). Where that
+/// folder cannot be written to (under Program Files, say), %APPDATA%\AccessTerm instead.
+pub fn app_data_dir() -> PathBuf {
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let roaming = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("AccessTerm");
+        let Some(beside) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(PathBuf::from)) else { return roaming };
+        if !writable(&beside) {
+            return roaming;
+        }
+        // Settings saved before AccessTerm was portable come along the first time.
+        let (old, new) = (roaming.join("settings.json"), beside.join("settings.json"));
+        if !new.exists() && old.exists() {
+            let _ = std::fs::copy(&old, &new);
+        }
+        beside
+    })
+    .clone()
+}
+
+fn writable(dir: &std::path::Path) -> bool {
+    let probe = dir.join(format!(".accessterm-write-test-{}", std::process::id()));
+    let ok = std::fs::write(&probe, b"").is_ok();
+    let _ = std::fs::remove_file(&probe);
+    ok
+}
+
+fn path() -> PathBuf {
+    app_data_dir().join("settings.json")
+}
+
+thread_local! {
+    static SETTINGS: RefCell<Settings> = RefCell::new(load());
+}
+
+fn load() -> Settings {
+    std::fs::read_to_string(path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+}
+
+/// The current settings.
+pub fn get() -> Settings {
+    SETTINGS.with(|s| s.borrow().clone())
+}
+
+/// Changes the settings and saves them.
+pub fn update(change: impl FnOnce(&mut Settings)) {
+    SETTINGS.with(|s| {
+        let mut s = s.borrow_mut();
+        change(&mut s);
+        let _ = std::fs::create_dir_all(app_data_dir());
+        if let Ok(json) = serde_json::to_string_pretty(&*s) {
+            let _ = std::fs::write(path(), json);
+        }
+    });
+}

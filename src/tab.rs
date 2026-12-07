@@ -1,0 +1,1907 @@
+//! One terminal: a tab with its own shell, transcript and command blocks. The port of the
+//! Mac's MainViewController, on Windows controls.
+//!
+//! Three parts, top to bottom:
+//!  1. Transcript: a read-only rich edit control. Screen readers drive it with the caret --
+//!     up and down by line, Ctrl+arrows by word, arrows by character, Shift extends the
+//!     selection, Ctrl+A and Ctrl+C work -- with nothing to "interact with" first. The session
+//!     builds the lines; this mirrors them, adding new ones at the end and rewriting in place
+//!     the ones a program redrew, without moving the caret off the text it was on.
+//!  2. Current line: a read-only field with whatever is not part of a line yet (usually the
+//!     prompt, or a program's question).
+//!  3. Command line: a real edit field. Typing, the caret, selection, word movement, undo and
+//!     input methods are all the system's own, read by the screen reader as in any field.
+//!     Enter sends the line. While a full-screen program has the screen it is swapped for a
+//!     "Program input" pane that sends every key straight to the program.
+
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::rc::{Rc, Weak};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use wxdragon::prelude::*;
+
+use crate::announcer::{Announcer, LineNews, Priority, prompt_default_spoken};
+use crate::keys;
+use crate::narrator::{Indentation, ScreenFrame, ScreenNarrator, ScreenText, symbols_spoken_all, trim_ws};
+use crate::pty::{Pty, PtyEvent};
+use crate::richedit::RichText;
+use crate::session::{CommandBlock, Session, SessionEvent, TerminalUpdate};
+use crate::settings;
+use crate::shell::{self, ShellKind};
+use crate::tone;
+use crate::transcript::utf16_len;
+use crate::vi::{Effect, ViLineEditor, ViMode};
+
+pub const COLS: usize = 160;
+pub const ROWS: usize = 50;
+
+static PASTE_SEQUENCE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+enum Scheduled {
+    Send(Vec<u8>),
+    Announce { generation: u64, text: String },
+}
+
+#[derive(Clone, Copy)]
+pub enum CursorUnit {
+    Line,
+    Word,
+    Character,
+}
+
+pub struct Tab {
+    pub panel: Panel,
+    transcript_ctrl: TextCtrl,
+    live_ctrl: TextCtrl,
+    input: TextCtrl,
+    pane: Panel,
+    input_label: StaticText,
+    rich: RichText,
+    pub session: Session,
+    pty: Option<Pty>,
+    pty_events: Arc<Mutex<VecDeque<PtyEvent>>>,
+    pub announcer: Announcer,
+    news: LineNews,
+    narrator: ScreenNarrator,
+    screen_lines: Option<Vec<String>>,
+    last_frame: Option<ScreenFrame>,
+    last_command_offset: Option<usize>,
+    pending_echo: Option<String>,
+    completion_in_flight: Option<String>,
+    completion_deadline: Option<Instant>,
+    live_text: String,
+    announced_live_text: String,
+    /// The title the program set, or the shell's name.
+    pub title: String,
+    pub title_changed: bool,
+    shell_kind: ShellKind,
+    history: Vec<String>,
+    history_index: Option<usize>,
+    history_draft: String,
+    vi: ViLineEditor,
+    input_shadow: (String, usize),
+    scheduled: Vec<(Instant, Scheduled)>,
+    quiet_generation: u64,
+    pub exited: bool,
+    pub find_text: String,
+    /// The top-level window, for telling whether this terminal is the one being listened to.
+    frame_hwnd: isize,
+    /// Whether this is the selected tab of its window. Set by the window.
+    pub selected: bool,
+    /// The program's question the user last answered, and the answer, while it may still
+    /// be the last thing on the screen.
+    answered: Option<(String, String)>,
+    /// A line was finished since that answer, so the same question again is asked again.
+    reask_armed: bool,
+    /// Up or Down went to a program: until then, the next redraw is read as a selection.
+    selection_due: Option<Instant>,
+}
+
+fn is_blank(s: &str) -> bool {
+    trim_ws(s).is_empty()
+}
+
+fn collapse_spaces(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut last_space = false;
+    for c in s.chars() {
+        if c == ' ' {
+            if !last_space {
+                out.push(c);
+            }
+            last_space = true;
+        } else {
+            out.push(c);
+            last_space = false;
+        }
+    }
+    out
+}
+
+/// UTF-16 offset to character index, for a single-line field's caret.
+fn char_index(text: &str, utf16: usize) -> usize {
+    let mut units = 0;
+    for (index, c) in text.chars().enumerate() {
+        if units >= utf16 {
+            return index;
+        }
+        units += c.len_utf16();
+    }
+    text.chars().count()
+}
+
+fn utf16_index(text: &str, chars: usize) -> usize {
+    text.chars().take(chars).map(char::len_utf16).sum()
+}
+
+/// How a stretch of the command line is said: whitespace is named, a long stretch counted.
+fn describing(crossed: &str) -> String {
+    let count = crossed.chars().count();
+    if count == 0 {
+        return String::new();
+    }
+    if count > 60 {
+        return format!("{count} characters");
+    }
+    if !is_blank(crossed) {
+        return if settings::get().speak_symbols { symbols_spoken_all(crossed) } else { crossed.to_string() };
+    }
+    if count == 1 { "space".into() } else { format!("{count} spaces") }
+}
+
+/// Binds a handler that reaches the tab, skipping the event when the tab is already busy (an
+/// event raised synchronously by something the tab itself is doing).
+fn with_tab<R>(weak: &Weak<RefCell<Tab>>, f: impl FnOnce(&mut Tab) -> R) -> Option<R> {
+    let tab = weak.upgrade()?;
+    let mut tab = tab.try_borrow_mut().ok()?;
+    Some(f(&mut tab))
+}
+
+impl Tab {
+    pub fn new(parent: &Notebook, frame_hwnd: isize) -> Rc<RefCell<Tab>> {
+        let panel = Panel::builder(parent).build();
+        let sizer = BoxSizer::builder(Orientation::Vertical).build();
+
+        let transcript_label = StaticText::builder(&panel).with_label("&Transcript").build();
+        let transcript_ctrl = TextCtrl::builder(&panel)
+            .with_style(TextCtrlStyle::MultiLine | TextCtrlStyle::ReadOnly | TextCtrlStyle::Rich2 | TextCtrlStyle::DontWrap | TextCtrlStyle::NoHideSel)
+            .build();
+        let live_label = StaticText::builder(&panel).with_label("C&urrent line").build();
+        let live_ctrl = TextCtrl::builder(&panel)
+            .with_style(TextCtrlStyle::MultiLine | TextCtrlStyle::ReadOnly | TextCtrlStyle::DontWrap)
+            .with_size(Size::new(-1, 60))
+            .build();
+        let input_label = StaticText::builder(&panel).with_label("Co&mmand line").build();
+        let input = TextCtrl::builder(&panel)
+            .with_style(TextCtrlStyle::ProcessEnter | TextCtrlStyle::ProcessTab)
+            .build();
+        let pane = Panel::builder(&panel).with_size(Size::new(-1, 28)).build();
+        pane.set_label("Program input");
+        pane.set_can_focus(true);
+        // Every key is the program's, Tab and Enter included: no dialog navigation here.
+        const WANTS_CHARS: i64 = 0x0004_0000;
+        const TAB_TRAVERSAL: i64 = 0x0008_0000;
+        pane.set_style_raw((pane.get_style_raw() | WANTS_CHARS) & !TAB_TRAVERSAL);
+        pane.hide();
+
+        let font = Font::builder()
+            .with_family(FontFamily::Modern)
+            .with_point_size(11)
+            .with_face_name("Consolas")
+            .build();
+        if let Some(font) = font {
+            transcript_ctrl.set_font(&font);
+            live_ctrl.set_font(&font);
+            input.set_font(&font);
+        }
+
+        sizer.add(&transcript_label, 0, SizerFlag::Left | SizerFlag::Right | SizerFlag::Top, 6);
+        sizer.add(&transcript_ctrl, 1, SizerFlag::Expand | SizerFlag::All, 6);
+        sizer.add(&live_label, 0, SizerFlag::Left | SizerFlag::Right, 6);
+        sizer.add(&live_ctrl, 0, SizerFlag::Expand | SizerFlag::All, 6);
+        sizer.add(&input_label, 0, SizerFlag::Left | SizerFlag::Right, 6);
+        sizer.add(&input, 0, SizerFlag::Expand | SizerFlag::All, 6);
+        sizer.add(&pane, 0, SizerFlag::Expand | SizerFlag::All, 6);
+        panel.set_sizer(sizer, true);
+
+        let dark = crate::app::is_dark();
+        let rich = RichText::new(transcript_ctrl.get_handle(), dark);
+
+        let command = shell::shell_command();
+        let history = if command.kind == ShellKind::PowerShell { shell::load_history() } else { Vec::new() };
+        let pty_events = Arc::new(Mutex::new(VecDeque::new()));
+
+        let tab = Rc::new(RefCell::new(Tab {
+            panel,
+            transcript_ctrl,
+            live_ctrl,
+            input,
+            pane,
+            input_label,
+            rich,
+            session: Session::new(COLS, ROWS),
+            pty: None,
+            pty_events: pty_events.clone(),
+            announcer: Announcer::default(),
+            news: LineNews::default(),
+            narrator: ScreenNarrator::default(),
+            screen_lines: None,
+            last_frame: None,
+            last_command_offset: None,
+            pending_echo: None,
+            completion_in_flight: None,
+            completion_deadline: None,
+            live_text: String::new(),
+            announced_live_text: String::new(),
+            title: command.display_name.clone(),
+            title_changed: true,
+            shell_kind: command.kind,
+            history,
+            history_index: None,
+            history_draft: String::new(),
+            vi: ViLineEditor::default(),
+            input_shadow: (String::new(), 0),
+            scheduled: Vec::new(),
+            quiet_generation: 0,
+            exited: false,
+            find_text: String::new(),
+            frame_hwnd,
+            selected: true,
+            answered: None,
+            reask_armed: false,
+            selection_due: None,
+        }));
+
+        Self::bind_events(&tab);
+
+        {
+            let mut t = tab.borrow_mut();
+            t.rich.colors = settings::get().show_colors;
+            t.append_external(&[format!(
+                "AccessTerm ready. Shell: {}. Ctrl+1 transcript, Ctrl+2 command line.",
+                command.display_name
+            )]);
+            let sink_events = pty_events.clone();
+            let spawned = Pty::spawn(
+                &command.command_line,
+                &shell::environment(),
+                &shell::home_dir(),
+                COLS as i16,
+                ROWS as i16,
+                Box::new(move |event| {
+                    // Polled by the window's timer: nothing here may touch the GUI.
+                    if let Ok(mut queue) = sink_events.lock() {
+                        queue.push_back(event);
+                    }
+                }),
+            );
+            match spawned {
+                Ok(pty) => t.pty = Some(pty),
+                Err(error) => {
+                    let message = format!("[Could not start {}: {error}]", command.command_line);
+                    t.append_external(&[message.clone()]);
+                    t.session.is_running = false;
+                    t.exited = true;
+                    t.live_ctrl.change_value(&message);
+                    t.input.enable(false);
+                }
+            }
+        }
+        tab
+    }
+
+    fn bind_events(tab: &Rc<RefCell<Tab>>) {
+        let t = tab.borrow();
+        let weak = Rc::downgrade(tab);
+
+        let w = weak.clone();
+        t.input.on_key_down(move |event| {
+            let handled = match &event {
+                WindowEventData::Keyboard(k) => with_tab(&w, |tab| {
+                    tab.input_key_down(k.get_key_code().unwrap_or(0), k.shift_down(), k.alt_down(), k.control_down())
+                })
+                .unwrap_or(false),
+                _ => false,
+            };
+            if !handled {
+                event.skip(true);
+            }
+        });
+        let w = weak.clone();
+        t.input.on_char(move |event| {
+            let handled = match &event {
+                WindowEventData::Keyboard(k) => with_tab(&w, |tab| {
+                    let code = k.get_unicode_key().filter(|&c| c > 0).or(k.get_key_code()).unwrap_or(0);
+                    tab.input_char(code, k.alt_down(), k.control_down())
+                })
+                .unwrap_or(false),
+                _ => false,
+            };
+            if !handled {
+                event.skip(true);
+            }
+        });
+        let w = weak.clone();
+        t.input.on_text_updated(move |_| {
+            with_tab(&w, |tab| tab.input_changed());
+        });
+
+        let w = weak.clone();
+        t.pane.on_key_down(move |event| {
+            let handled = match &event {
+                WindowEventData::Keyboard(k) => with_tab(&w, |tab| {
+                    tab.pane_key_down(k.get_key_code().unwrap_or(0), k.shift_down(), k.alt_down(), k.control_down())
+                })
+                .unwrap_or(false),
+                _ => false,
+            };
+            if !handled {
+                event.skip(true);
+            }
+        });
+        let w = weak.clone();
+        t.pane.on_char(move |event| {
+            let handled = match &event {
+                WindowEventData::Keyboard(k) => with_tab(&w, |tab| {
+                    let code = k.get_unicode_key().filter(|&c| c > 0).or(k.get_key_code()).unwrap_or(0);
+                    tab.pane_char(code, k.alt_down(), k.control_down())
+                })
+                .unwrap_or(false),
+                _ => false,
+            };
+            if !handled {
+                event.skip(true);
+            }
+        });
+
+        let w = weak.clone();
+        t.transcript_ctrl.on_key_down(move |event| {
+            let handled = match &event {
+                WindowEventData::Keyboard(k) => with_tab(&w, |tab| {
+                    tab.transcript_key_down(k.get_key_code().unwrap_or(0), k.shift_down(), k.alt_down(), k.control_down())
+                })
+                .unwrap_or(false),
+                _ => false,
+            };
+            if !handled {
+                event.skip(true);
+            }
+        });
+        let w = weak.clone();
+        t.transcript_ctrl.on_char(move |event| {
+            let handled = match &event {
+                WindowEventData::Keyboard(k) => with_tab(&w, |tab| {
+                    let code = k.get_unicode_key().filter(|&c| c > 0).unwrap_or(0);
+                    tab.transcript_char(code, k.alt_down(), k.control_down())
+                })
+                .unwrap_or(false),
+                _ => false,
+            };
+            if !handled {
+                event.skip(true);
+            }
+        });
+    }
+
+    // -- Lifetime -------------------------------------------------------------------------
+
+    pub fn terminate(&mut self) {
+        if let Some(pty) = &self.pty {
+            pty.terminate();
+        }
+    }
+
+    /// Whether a program (not just the shell at its prompt) is running: closing would kill it.
+    pub fn is_busy(&self) -> bool {
+        !self.exited && self.session.is_running && self.session.program_is_running()
+    }
+
+    /// Whether this terminal's output should be spoken: it is the selected tab of the window
+    /// in front. Only one terminal is listened to at a time; a background one records in
+    /// silence, and its bell is the one voice it keeps.
+    pub fn is_key_window(&self) -> bool {
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+        let foreground = unsafe { GetForegroundWindow() } as isize;
+        self.selected && foreground == self.frame_hwnd
+    }
+
+    pub fn focus_default(&self) {
+        if self.screen_lines.is_some() {
+            self.pane.set_focus();
+        } else {
+            self.input.set_focus();
+        }
+    }
+
+    // -- The heartbeat --------------------------------------------------------------------
+
+    pub fn tick(&mut self, now: Instant) {
+        let events: Vec<PtyEvent> = match self.pty_events.lock() {
+            Ok(mut queue) => queue.drain(..).collect(),
+            Err(_) => Vec::new(),
+        };
+        let mut exit: Option<Option<u32>> = None;
+        for event in events {
+            match event {
+                PtyEvent::Data(bytes) => self.session.data_received(&bytes),
+                PtyEvent::Exited(code) => exit = Some(code),
+            }
+        }
+        if exit.is_some() {
+            self.session.update_due = None;
+            self.session.process_terminated();
+        } else {
+            self.session.tick(now);
+        }
+        for event in std::mem::take(&mut self.session.events) {
+            match event {
+                SessionEvent::Update(update) => self.did_update(update),
+                SessionEvent::CompleteLine { buffer, cursor, candidates } => self.did_complete_line(&buffer, cursor, &candidates),
+                SessionEvent::Bell => self.did_ring_bell(),
+                SessionEvent::Title(title) => {
+                    self.title = short_title(&title);
+                    self.title_changed = true;
+                }
+            }
+        }
+        if let Some(code) = exit {
+            self.did_terminate(code);
+        }
+
+        let due: Vec<Scheduled> = {
+            let mut due = Vec::new();
+            let mut index = 0;
+            while index < self.scheduled.len() {
+                if self.scheduled[index].0 <= now {
+                    due.push(self.scheduled.remove(index).1);
+                } else {
+                    index += 1;
+                }
+            }
+            due
+        };
+        for action in due {
+            match action {
+                Scheduled::Send(bytes) => self.session.send(&bytes),
+                Scheduled::Announce { generation, text } => {
+                    if generation == self.quiet_generation {
+                        self.announcer.announce_now(&text, Priority::High);
+                    }
+                }
+            }
+        }
+        if self.completion_deadline.is_some_and(|d| d <= now) {
+            self.completion_deadline = None;
+            self.completion_in_flight = None;
+        }
+        self.flush_outbox();
+        self.announcer.tick(now);
+    }
+
+    fn flush_outbox(&mut self) {
+        let bytes = self.session.take_outbox();
+        if !bytes.is_empty() {
+            if let Some(pty) = &self.pty {
+                pty.write(&bytes);
+            }
+        }
+    }
+
+    fn after(&mut self, delay: Duration, action: Scheduled) {
+        self.scheduled.push((Instant::now() + delay, action));
+    }
+
+    // -- Sending --------------------------------------------------------------------------
+
+    /// Sends a line the user typed. The Enter goes as a write of its own, a moment after the
+    /// text: programs tell typing from pasting by how much arrives at once, and Claude Code
+    /// treats anything over about sixty bytes as a paste -- so an Enter in the same write is
+    /// pasted text, not "send this". Only text spanning several lines is wrapped in paste
+    /// markers when the program asked for them: a program waiting on one keystroke reads a
+    /// bracketed "y" as pasted text and discards it.
+    fn send_text(&mut self, body: &str) {
+        if !body.is_empty() {
+            let multi = body.contains('\n') || body.contains('\r');
+            if self.session.bracketed_paste_mode() && multi {
+                self.session.send(format!("\x1b[200~{body}\x1b[201~").as_bytes());
+            } else {
+                self.session.send(body.as_bytes());
+            }
+        }
+        self.flush_outbox();
+        self.after(Duration::from_millis(20), Scheduled::Send(b"\r".to_vec()));
+    }
+
+    fn send_bytes(&mut self, bytes: &[u8]) {
+        self.session.send(bytes);
+        self.flush_outbox();
+    }
+
+    /// Hands the shell a key it answers for itself, along with anything typed here that it
+    /// has not seen: completion and history work on the line the shell holds.
+    fn send_to_shell(&mut self, bytes: &[u8]) {
+        let pending = self.input.get_value();
+        if !pending.is_empty() {
+            self.set_input("", 0);
+            self.last_command_offset = Some(self.session.transcript.length);
+            self.session.send(pending.as_bytes());
+        }
+        if self.screen_lines.is_some() {
+            self.narrator.word_motion = bytes.len() == 1 && b"wbeWBE".contains(&bytes[0]);
+        }
+        self.send_bytes(bytes);
+    }
+
+    fn submit(&mut self) {
+        let text = self.input.get_value();
+        self.vi.reset();
+        self.set_input("", 0);
+        let typed = trim_ws(&text).to_string();
+        if !typed.is_empty() && !self.session.program_is_running() && self.history.last() != Some(&typed) {
+            self.history.push(typed.clone());
+        }
+        self.history_index = None;
+        self.last_command_offset = Some(self.session.transcript.length);
+        let question = trim_ws(&self.live_text).to_string();
+        if self.session.program_is_running() && self.screen_lines.is_none() && looks_like_question(&question) {
+            self.answered = Some((question, typed.clone()));
+            self.reask_armed = false;
+        }
+        self.pending_echo = if typed.is_empty() { None } else { Some(typed) };
+        self.send_text(&text);
+    }
+
+    /// Sets the command line's text and caret without raising a change event of our own.
+    fn set_input(&mut self, text: &str, caret_chars: usize) {
+        // Only a real change replaces the text: replacing it with itself is still a change to
+        // the field, and a moving caret should be the only thing that happened.
+        if self.input.get_value() != text {
+            self.input.change_value(text);
+        }
+        let caret = utf16_index(text, caret_chars) as i64;
+        self.input.set_insertion_point(caret);
+        self.input_shadow = (text.to_string(), caret_chars);
+    }
+
+    fn input_caret(&self) -> usize {
+        let text = self.input.get_value();
+        char_index(&text, self.input.get_insertion_point().max(0) as usize)
+    }
+
+    /// The user typed into the command line: in vi insert mode, the change is one undo step
+    /// with whatever else is typed before Escape.
+    fn input_changed(&mut self) {
+        let text = self.input.get_value();
+        let caret = self.input_caret();
+        if self.vi_active() && self.vi.mode == ViMode::Insert {
+            let (old, old_caret) = self.input_shadow.clone();
+            self.vi.note_insert_edit(&old.chars().collect::<Vec<_>>(), old_caret);
+        }
+        self.input_shadow = (text, caret);
+    }
+
+    // -- The command line's keys ----------------------------------------------------------
+
+    fn vi_active(&self) -> bool {
+        settings::get().vi_command_line && !self.session.program_is_running()
+    }
+
+    /// Whether Up and Down at the prompt recall history here, in the command line, rather
+    /// than going to the shell: whenever the shell reports its prompt and nothing else is
+    /// running. A recalled command is then on the line to hear, edit and send.
+    fn local_history(&self) -> bool {
+        self.session.has_command_markers() && !self.session.program_is_running()
+    }
+
+    fn input_key_down(&mut self, code: i32, shift: bool, alt: bool, ctrl: bool) -> bool {
+        if self.exited {
+            return true;
+        }
+        if (ctrl && !alt && !shift && code == 'V' as i32) || (shift && !ctrl && code == WXK_INSERT) {
+            self.paste();
+            return true;
+        }
+        if ctrl && !alt && !shift {
+            match code {
+                c if c == 'C' as i32 => {
+                    let (from, to) = self.input.get_selection();
+                    if from != to {
+                        return false;
+                    }
+                    self.send_to_shell(&[0x03]);
+                    return true;
+                }
+                c if c == 'D' as i32 => {
+                    self.send_to_shell(&[0x04]);
+                    return true;
+                }
+                c if c == 'L' as i32 => {
+                    self.send_to_shell(&[0x0c]);
+                    return true;
+                }
+                c if c == 'Z' as i32 => {
+                    if self.input.get_value().is_empty() {
+                        self.send_to_shell(&[0x1a]);
+                        return true;
+                    }
+                    return false;
+                }
+                _ => {}
+            }
+        }
+
+        if self.vi_active() {
+            if let Some(handled) = self.vi_key_down(code, ctrl) {
+                return handled;
+            }
+        } else if self.vi.mode == ViMode::Normal {
+            self.vi.reset();
+        }
+
+        match code {
+            WXK_RETURN | WXK_NUMPAD_ENTER => {
+                self.submit();
+                true
+            }
+            WXK_ESCAPE => {
+                self.send_to_shell(&[0x1b]);
+                true
+            }
+            WXK_TAB | WXK_NUMPAD_TAB if !ctrl => {
+                if shift {
+                    self.send_to_shell(b"\x1b[Z");
+                } else {
+                    self.complete();
+                }
+                true
+            }
+            WXK_UP | WXK_NUMPAD_UP if !alt && !ctrl => {
+                if self.local_history() {
+                    self.recall_history(true);
+                } else {
+                    self.expect_selection();
+                    self.send_to_shell(b"\x1b[A");
+                }
+                true
+            }
+            WXK_DOWN | WXK_NUMPAD_DOWN if !alt && !ctrl => {
+                if self.local_history() {
+                    self.recall_history(false);
+                } else {
+                    self.expect_selection();
+                    self.send_to_shell(b"\x1b[B");
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn input_char(&mut self, code: i32, alt: bool, ctrl: bool) -> bool {
+        if self.exited {
+            return true;
+        }
+        // Enter, Escape and Tab were acted on as keys already. The characters Windows makes
+        // from them still arrive, and a single-line edit field answers each with the system
+        // beep: they stop here.
+        if matches!(code, 0x0d | 0x0a | 0x1b | 0x09) {
+            return true;
+        }
+        if !(self.vi_active() && self.vi.mode == ViMode::Normal) {
+            return false;
+        }
+        let Some(key) = char::from_u32(code as u32) else { return true };
+        // Ctrl with Alt is AltGr, which is how ~ [ { and friends are typed on many layouts.
+        if ctrl && !alt && key != '\u{12}' {
+            return true;
+        }
+        if key.is_control() && key != '\u{12}' {
+            return true;
+        }
+        self.vi_normal_key(key);
+        true
+    }
+
+    /// vi-style keys that arrive as key codes: Escape, Backspace, Delete, Control-R. Returns
+    /// None for keys that keep their usual jobs (Enter, arrows, Tab).
+    fn vi_key_down(&mut self, code: i32, ctrl: bool) -> Option<bool> {
+        let text: Vec<char> = self.input.get_value().chars().collect();
+        let mut caret = self.input_caret();
+        if self.vi.mode == ViMode::Insert {
+            if code != WXK_ESCAPE {
+                return None;
+            }
+            let effects = self.vi.escape(&text, &mut caret);
+            let line: String = text.iter().collect();
+            self.set_input(&line, caret);
+            self.report(effects);
+            return Some(true);
+        }
+        match code {
+            WXK_RETURN | WXK_NUMPAD_ENTER | WXK_LEFT | WXK_RIGHT | WXK_HOME | WXK_END | WXK_UP | WXK_DOWN | WXK_TAB => None,
+            WXK_ESCAPE => {
+                let effects = self.vi.escape(&text, &mut caret);
+                self.report(effects);
+                Some(true)
+            }
+            WXK_BACK => {
+                self.vi_normal_key('h');
+                Some(true)
+            }
+            WXK_DELETE => {
+                self.vi_normal_key('x');
+                Some(true)
+            }
+            c if ctrl && c == 'R' as i32 => {
+                self.vi_normal_key('\u{12}');
+                Some(true)
+            }
+            // Characters arrive as char events.
+            _ => Some(false),
+        }
+    }
+
+    fn vi_normal_key(&mut self, key: char) {
+        let mut text: Vec<char> = self.input.get_value().chars().collect();
+        let mut caret = self.input_caret();
+        let effects = self.vi.normal(key, &mut text, &mut caret);
+        let line: String = text.iter().collect();
+        self.set_input(&line, caret);
+        self.report(effects);
+    }
+
+    /// Says what a vi command did, as one announcement: a second would cut the first off.
+    fn report(&mut self, effects: Vec<Effect>) {
+        let mut phrases = Vec::new();
+        for effect in effects {
+            match effect {
+                Effect::Say(s) => phrases.push(describing(&s)),
+                Effect::Message(m) => phrases.push(m),
+                Effect::Deleted(s) => phrases.push(format!("{} deleted", describing(&s))),
+                Effect::Yanked(s) => phrases.push(format!("yanked {}", describing(&s))),
+                Effect::Pasted(s) => phrases.push(format!("pasted {}", describing(&s))),
+                Effect::History { older } => {
+                    if self.local_history() {
+                        self.recall_history(older);
+                    } else {
+                        self.send_to_shell(if older { b"\x1b[A" } else { b"\x1b[B" });
+                    }
+                }
+                Effect::Invalid => wxdragon::bell(),
+            }
+        }
+        let said = phrases.into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(", ");
+        if !said.is_empty() {
+            self.announcer.announce_now(&said, Priority::High);
+        }
+    }
+
+    /// Up and Down: the commands run before, newest first, on the command line to hear, edit
+    /// and send. What was being typed is kept and comes back past the newest.
+    fn recall_history(&mut self, older: bool) {
+        if self.history.is_empty() {
+            self.announcer.announce_now("No history", Priority::High);
+            return;
+        }
+        let next = match (self.history_index, older) {
+            (None, true) => {
+                self.history_draft = self.input.get_value();
+                Some(self.history.len() - 1)
+            }
+            (None, false) => {
+                self.announcer.announce_now("End of history", Priority::High);
+                return;
+            }
+            (Some(0), true) => {
+                self.announcer.announce_now("Start of history", Priority::High);
+                return;
+            }
+            (Some(i), true) => Some(i - 1),
+            (Some(i), false) if i + 1 < self.history.len() => Some(i + 1),
+            (Some(_), false) => None,
+        };
+        self.history_index = next;
+        let text = match next {
+            Some(i) => self.history[i].clone(),
+            None => self.history_draft.clone(),
+        };
+        let length = text.chars().count();
+        self.set_input(&text, length);
+        self.vi.reset();
+        let spoken = if text.is_empty() { "blank".to_string() } else { text };
+        self.announcer.announce_now(&spoken, Priority::High);
+    }
+
+    /// Tab. At the shell's prompt the shell completes the line and hands it back (see the
+    /// integration); the caret goes to the shell too, so completion happens where it is.
+    fn complete(&mut self) {
+        if !self.local_history() || self.shell_kind != ShellKind::PowerShell {
+            self.send_to_shell(&[0x09]);
+            return;
+        }
+        let text = self.input.get_value();
+        let caret = self.input_caret();
+        let after = text.chars().count().saturating_sub(caret);
+        self.set_input("", 0);
+        let mut bytes = text.as_bytes().to_vec();
+        for _ in 0..after {
+            bytes.extend_from_slice(b"\x1b[D");
+        }
+        bytes.push(0x09);
+        self.send_bytes(&bytes);
+        self.completion_in_flight = Some(text);
+        self.completion_deadline = Some(Instant::now() + Duration::from_secs(2));
+    }
+
+    fn did_complete_line(&mut self, buffer: &str, cursor: usize, candidates: &[String]) {
+        let sent = self.completion_in_flight.take();
+        self.completion_deadline = None;
+        let caret = char_index(buffer, cursor);
+        self.set_input(buffer, caret);
+        self.input.set_focus();
+        let mut said = if sent.as_deref() == Some(buffer) {
+            "No unique completion.".to_string()
+        } else {
+            completed_word(buffer, caret)
+        };
+        if !candidates.is_empty() {
+            let shown: Vec<&str> = candidates.iter().take(20).map(String::as_str).collect();
+            said.push_str(&format!(" {} possibilities: {}", candidates.len(), shown.join(", ")));
+            if candidates.len() > shown.len() {
+                said.push_str(", and more");
+            }
+        }
+        let said = trim_ws(&said).to_string();
+        if !said.is_empty() {
+            self.announcer.announce_now(&said, Priority::High);
+        }
+    }
+
+    /// Ctrl+V. A single line is inserted for review, exactly as if typed. A paste with line
+    /// breaks in it is not flattened -- they carry meaning, like a here-string's end or the
+    /// body of a loop -- so it is saved as a script, and the command that runs it is put on
+    /// the line: still a command to look at before it runs, and the transcript records
+    /// exactly what ran.
+    pub fn paste(&mut self) {
+        if self.exited {
+            return;
+        }
+        let Some(pasted) = Clipboard::get().get_text() else { return };
+        let normalized = pasted.replace("\r\n", "\n").replace('\r', "\n");
+        if self.screen_lines.is_some() {
+            self.paste_to_program(&normalized);
+            return;
+        }
+        let line = normalized.strip_suffix('\n').unwrap_or(&normalized).to_string();
+        if !line.contains('\n') {
+            self.input.write_text(&line);
+            return;
+        }
+        let ended = if normalized.ends_with('\n') { normalized.clone() } else { format!("{normalized}\n") };
+        let count = ended.matches('\n').count();
+        let sequence = PASTE_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        let dir = std::env::temp_dir().join(format!("AccessTerm-{}", std::process::id()));
+        let (file, command) = match self.shell_kind {
+            ShellKind::PowerShell => {
+                let file = dir.join(format!("paste-{sequence}.ps1"));
+                let quoted = file.to_string_lossy().replace('\'', "''");
+                (file, format!("Invoke-Expression (Get-Content -Raw -LiteralPath '{quoted}')"))
+            }
+            ShellKind::Cmd => {
+                let file = dir.join(format!("paste-{sequence}.cmd"));
+                let command = format!("call \"{}\"", file.to_string_lossy());
+                (file, command)
+            }
+            ShellKind::Other => {
+                // A shell AccessTerm knows nothing about gets the paste as a paste.
+                self.send_to_shell(&[]);
+                let body = if self.session.bracketed_paste_mode() { format!("\x1b[200~{ended}\x1b[201~") } else { ended.clone() };
+                self.send_bytes(body.as_bytes());
+                self.announcer.announce_now(&format!("Pasted {count} lines to the shell"), Priority::High);
+                return;
+            }
+        };
+        let contents = if self.shell_kind == ShellKind::Cmd { ended.replace('\n', "\r\n") } else { ended };
+        let written = std::fs::create_dir_all(&dir).and_then(|_| {
+            let mut bytes = Vec::new();
+            if self.shell_kind == ShellKind::PowerShell {
+                bytes.extend_from_slice("\u{FEFF}".as_bytes());
+            }
+            bytes.extend_from_slice(contents.as_bytes());
+            std::fs::write(&file, bytes)
+        });
+        if written.is_err() {
+            self.announcer.announce_now("Paste failed: could not save it as a script", Priority::High);
+            return;
+        }
+        let length = command.chars().count();
+        self.set_input(&command, length);
+        self.announcer
+            .announce_now(&format!("Pasted {count} lines as a script; Enter runs it"), Priority::High);
+    }
+
+    /// A paste while a program owns the screen goes straight to it, line breaks as carriage
+    /// returns, marked as a paste when the program asked (vim does, so autoindent stays off).
+    fn paste_to_program(&mut self, normalized: &str) {
+        let body = if self.session.bracketed_paste_mode() {
+            let inner = normalized.replace("\x1b[200~", "").replace("\x1b[201~", "").replace('\n', "\r");
+            format!("\x1b[200~{inner}\x1b[201~")
+        } else {
+            normalized.replace('\n', "\r")
+        };
+        self.send_bytes(body.as_bytes());
+    }
+
+    // -- Program input pane (full-screen programs) ----------------------------------------
+
+    fn pane_key_down(&mut self, code: i32, shift: bool, alt: bool, ctrl: bool) -> bool {
+        if self.exited {
+            return true;
+        }
+        // The app's own shortcuts are not the program's.
+        if crate::keymap::is_bound(code, ctrl, alt, shift) {
+            return false;
+        }
+        let app = self.session.application_cursor_keys();
+        if let Some(bytes) = keys::encode_special(code, shift, alt, ctrl, app) {
+            self.send_to_shell(&bytes);
+            return true;
+        }
+        false
+    }
+
+    fn pane_char(&mut self, code: i32, alt: bool, ctrl: bool) -> bool {
+        if self.exited || code <= 0 {
+            return true;
+        }
+        let Some(ch) = char::from_u32(code as u32) else { return true };
+        if (ch as u32) < 0x20 || ch as u32 == 0x7f {
+            // A control character the keyboard produced (Ctrl+letter and friends).
+            let mut bytes = Vec::new();
+            if alt && !ctrl {
+                bytes.push(0x1b);
+            }
+            bytes.push(ch as u8);
+            self.send_to_shell(&bytes);
+            return true;
+        }
+        let bytes = keys::encode_char(ch, alt, ctrl);
+        self.send_to_shell(&bytes);
+        true
+    }
+
+    // -- Transcript keys ------------------------------------------------------------------
+
+    fn transcript_key_down(&mut self, code: i32, shift: bool, alt: bool, ctrl: bool) -> bool {
+        if code == WXK_F3 && !ctrl && !alt {
+            let text = self.find_text.clone();
+            if text.is_empty() {
+                self.announcer.announce_now("Nothing to find yet. Ctrl+Shift+F to find.", Priority::High);
+            } else {
+                self.find(&text, !shift);
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Typing in the transcript is typing a command: the key goes to the command line (or
+    /// the program), and focus with it.
+    fn transcript_char(&mut self, code: i32, alt: bool, ctrl: bool) -> bool {
+        if self.exited || code < 0x20 || ctrl || alt {
+            return false;
+        }
+        let Some(ch) = char::from_u32(code as u32) else { return false };
+        if self.screen_lines.is_some() {
+            self.pane.set_focus();
+            self.send_to_shell(&keys::encode_char(ch, false, false));
+        } else {
+            self.input.set_focus();
+            self.input.set_insertion_point_end();
+            self.input.write_text(&ch.to_string());
+        }
+        true
+    }
+
+    // -- Transcript text ------------------------------------------------------------------
+
+    /// Offset of the start of the last line that has any content.
+    fn last_line_start(&self) -> usize {
+        if let Some(screen) = &self.screen_lines {
+            let mut offset = 0;
+            let mut last = 0;
+            for row in screen {
+                if !is_blank(row) {
+                    last = offset;
+                }
+                offset += utf16_len(row) + 1;
+            }
+            return last;
+        }
+        let transcript = &self.session.transcript;
+        for (index, line) in transcript.lines.iter().enumerate().rev() {
+            if !is_blank(line) {
+                return transcript.offsets[index];
+            }
+        }
+        0
+    }
+
+    fn is_caret_at_end(&self) -> bool {
+        let (_, end) = self.rich.selection();
+        end >= self.last_line_start()
+    }
+
+    /// Whether new output should scroll the view: the caret only means "where I am reading"
+    /// while the transcript has focus.
+    fn should_follow_output(&self) -> bool {
+        !self.transcript_ctrl.has_focus() || self.is_caret_at_end()
+    }
+
+    fn move_caret(&self, offset: usize) {
+        let offset = offset.min(self.rich.len());
+        self.rich.set_selection(offset, offset);
+    }
+
+    /// The line the caret is on, spaces collapsed: column padding is dead air when spoken.
+    fn caret_line_text(&self) -> String {
+        let (start, _) = self.rich.selection();
+        if let Some(screen) = &self.screen_lines {
+            let mut offset = 0;
+            for row in screen {
+                let end = offset + utf16_len(row);
+                if start <= end {
+                    return collapse_spaces(row);
+                }
+                offset = end + 1;
+            }
+            return String::new();
+        }
+        let transcript = &self.session.transcript;
+        if transcript.lines.is_empty() {
+            return String::new();
+        }
+        let line = transcript.line_at(start);
+        collapse_spaces(&transcript.lines[line])
+    }
+
+    /// Moves the caret, takes focus, and says what was landed on -- once. The caret moves
+    /// before focus arrives, so the screen reader's own focus announcement reads the right
+    /// line; the announcement a moment later says the thing asked for in the app's words.
+    fn land_caret(&mut self, offset: usize, announcing: Option<String>) {
+        self.move_caret(offset);
+        self.transcript_ctrl.set_focus();
+        let spoken = announcing.unwrap_or_else(|| self.caret_line_text());
+        if is_blank(&spoken) {
+            return;
+        }
+        self.quiet_generation += 1;
+        let generation = self.quiet_generation;
+        self.after(Duration::from_millis(100), Scheduled::Announce { generation, text: spoken });
+    }
+
+    // -- Command blocks -------------------------------------------------------------------
+
+    fn caret_line(&self) -> usize {
+        let (start, _) = self.rich.selection();
+        self.session.transcript.line_at(start)
+    }
+
+    fn navigable_blocks(&self) -> Vec<CommandBlock> {
+        self.session.command_blocks().into_iter().filter(|b| !b.command.is_empty()).collect()
+    }
+
+    fn block_index(line: usize, blocks: &[CommandBlock]) -> Option<usize> {
+        blocks.iter().rposition(|b| b.all_lines().start <= line)
+    }
+
+    fn announcement(block: &CommandBlock) -> String {
+        if block.failed() {
+            format!("{}, exit code {}", block.command, block.exit_code.unwrap_or(0))
+        } else {
+            block.command.clone()
+        }
+    }
+
+    fn land_on(&mut self, block: &CommandBlock) {
+        let offset = self.session.transcript.offset_of_line(block.command_line());
+        self.land_caret(offset, Some(Self::announcement(block)));
+    }
+
+    pub fn step_command(&mut self, delta: i32) {
+        if self.screen_lines.is_some() {
+            self.announcer.announce_now("Not available while a full-screen program is running", Priority::High);
+            return;
+        }
+        let blocks = self.navigable_blocks();
+        if blocks.is_empty() {
+            self.announcer.announce_now("No commands to move between", Priority::High);
+            return;
+        }
+        let line = self.caret_line();
+
+        if let Some(here) = Self::block_index(line, &blocks) {
+            let turns = &blocks[here].turns;
+            if !turns.is_empty() {
+                let turn = turns.iter().rposition(|t| t.all_lines().start <= line);
+                if delta > 0 {
+                    let next = turn.map_or(0, |t| t + 1);
+                    if next < turns.len() {
+                        let target = turns[next].clone();
+                        self.land_on(&target);
+                        return;
+                    }
+                } else if let Some(turn) = turn {
+                    let target = if line > turns[turn].command_line() {
+                        turns[turn].clone()
+                    } else if turn > 0 {
+                        turns[turn - 1].clone()
+                    } else {
+                        blocks[here].clone()
+                    };
+                    self.land_on(&target);
+                    return;
+                }
+            }
+        }
+
+        let current = Self::block_index(line, &blocks);
+        let mut target = current.map_or(if delta < 0 { blocks.len() as i64 } else { -1 }, |c| c as i64) + delta as i64;
+        if delta < 0 {
+            if let Some(current) = current {
+                if line > blocks[current].command_line() {
+                    target = current as i64;
+                }
+            }
+        }
+        if target < 0 || target as usize >= blocks.len() {
+            let message = if delta < 0 { "No previous command" } else { "No next command" };
+            self.announcer.announce_now(message, Priority::High);
+            return;
+        }
+        let block = blocks[target as usize].clone();
+        self.land_on(&block);
+    }
+
+    pub fn copy_block_output(&mut self) {
+        if self.screen_lines.is_some() {
+            self.announcer.announce_now("Not available while a full-screen program is running", Priority::High);
+            return;
+        }
+        let blocks = self.session.command_blocks();
+        let line = self.caret_line();
+        let Some(index) = Self::block_index(line, &blocks).or(blocks.len().checked_sub(1)) else {
+            self.announcer.announce_now("No output to copy", Priority::High);
+            return;
+        };
+        let block = &blocks[index];
+        let source = block.turns.iter().rev().find(|t| t.all_lines().start <= line).unwrap_or(block);
+        let lines = &self.session.transcript.lines;
+        let start = source.output_lines.start.min(lines.len());
+        let end = source.output_lines.end.min(lines.len());
+        if start >= end {
+            self.announcer.announce_now("No output to copy", Priority::High);
+            return;
+        }
+        let text = lines[start..end].join("\r\n") + "\r\n";
+        let count = end - start;
+        self.copy_to_clipboard(&text, &format!("Copied output, {count} {}", if count == 1 { "line" } else { "lines" }));
+    }
+
+    pub fn copy_all(&mut self) {
+        let text = self.session.transcript.lines.join("\r\n");
+        self.copy_to_clipboard(&text, "Copied entire transcript");
+    }
+
+    fn copy_to_clipboard(&mut self, text: &str, announce: &str) {
+        if Clipboard::get().set_text(text) {
+            self.announcer.announce_now(announce, Priority::High);
+        } else {
+            self.announcer.announce_now("Could not copy", Priority::High);
+        }
+    }
+
+    fn append_external(&mut self, lines: &[String]) {
+        self.session.append_external(lines);
+        self.mirror_appended(lines, &[]);
+    }
+
+    fn mirror_appended(&mut self, lines: &[String], styles: &[Vec<crate::session::StyleRun>]) {
+        if lines.is_empty() || self.screen_lines.is_some() {
+            return;
+        }
+        let follow = self.should_follow_output();
+        self.rich.append_lines(lines, styles, follow);
+    }
+
+    fn mirror_edits(&mut self, edits: &[crate::transcript::Edit], styles: &[Vec<crate::session::StyleRun>]) {
+        if edits.is_empty() || self.screen_lines.is_some() {
+            return;
+        }
+        let follow = self.should_follow_output();
+        for (index, edit) in edits.iter().enumerate() {
+            let runs = styles.get(index).map(Vec::as_slice).unwrap_or(&[]);
+            self.rich.replace(edit.location, edit.length, &edit.text, runs, follow);
+            let delta = utf16_len(&edit.text) as isize - edit.length as isize;
+            if let Some(offset) = self.last_command_offset {
+                if offset >= edit.location + edit.length {
+                    self.last_command_offset = Some((offset as isize + delta).max(0) as usize);
+                }
+            }
+        }
+    }
+
+    // -- What is said ---------------------------------------------------------------------
+
+    /// `skip_edits`: the redrawn lines were said another way (as the selected item).
+    fn announce_update(&mut self, update: &TerminalUpdate, extra: Vec<String>, already_spoken: &str, skip_edits: bool) {
+        let mut lines = self.news.news(update);
+        if skip_edits {
+            let redrawn: std::collections::HashSet<&str> = update.edits.iter().map(|e| e.text.as_str()).collect();
+            lines.retain(|l| !redrawn.contains(l.as_str()));
+        }
+        // The question, said when it was asked, is not said again when it becomes a line,
+        // with or without the answer echoed after it.
+        lines.retain(|l| {
+            let text = trim_ws(l);
+            !((!already_spoken.is_empty() && text == already_spoken) || self.is_answered(text))
+        });
+        self.drop_echo(&mut lines, update);
+        if !self.is_key_window() {
+            return;
+        }
+        // The current line is often the last line just printed: said once, not twice.
+        let extra: Vec<String> = extra.into_iter().filter(|e| !lines.iter().any(|l| trim_ws(l) == trim_ws(e))).collect();
+        let all: Vec<String> = lines.into_iter().chain(extra).map(|l| prompt_default_spoken(&l)).collect();
+        self.announcer.enqueue(all);
+    }
+
+    /// Whether this is the question the user answered last, as the screen shows it now:
+    /// alone, or with the answer echoed after it.
+    fn is_answered(&self, text: &str) -> bool {
+        let Some((question, answer)) = &self.answered else { return false };
+        let Some(rest) = text.strip_prefix(question.as_str()) else { return false };
+        let rest = trim_ws(rest);
+        rest.is_empty() || rest == answer.as_str()
+    }
+
+    fn expect_selection(&mut self) {
+        if self.screen_lines.is_none() && settings::get().track_selection {
+            self.selection_due = Some(Instant::now() + Duration::from_millis(1500));
+        }
+    }
+
+    /// After Up or Down went to a program, the item its redraw selected, if one can be told.
+    fn take_selection(&mut self, update: &TerminalUpdate) -> Option<String> {
+        let due = self.selection_due?;
+        if Instant::now() > due {
+            self.selection_due = None;
+            return None;
+        }
+        if update.edits.is_empty() {
+            return None;
+        }
+        self.selection_due = None;
+        selected_item(&update.edits)
+    }
+
+    /// Drops the echo of the command just sent, wherever the markers did not catch it. It
+    /// comes back once, right after the command goes, so it is matched once and forgotten.
+    fn drop_echo(&mut self, lines: &mut Vec<String>, update: &TerminalUpdate) {
+        let Some(echo) = self.pending_echo.clone() else { return };
+        if !update.user_echo_lines.is_empty() {
+            self.pending_echo = None;
+            return;
+        }
+        if let Some(index) = lines.iter().position(|l| is_echo(l, &echo)) {
+            lines.remove(index);
+            self.pending_echo = None;
+        }
+    }
+
+    /// A program's question, when this batch brought a new one: a prompt that waits for an
+    /// answer never ends in a newline, so nothing else would ever say it.
+    fn live_question(&mut self, update: &TerminalUpdate) -> Vec<String> {
+        if !update.program_is_running {
+            self.announced_live_text.clear();
+            return vec![];
+        }
+        if update.live_text_is_user_echo {
+            return vec![];
+        }
+        let question = trim_ws(&update.live_text).to_string();
+        if question.is_empty() {
+            return vec![];
+        }
+        // The same question on a fresh line after the last one was answered is asked again
+        // (one per file, say), and is said again.
+        let asked_again = self.reask_armed
+            && !update.live_text_is_fallback
+            && self.answered.as_ref().is_some_and(|(q, _)| *q == question);
+        if asked_again {
+            self.answered = None;
+            self.reask_armed = false;
+        } else if question == self.announced_live_text || self.is_answered(&question) {
+            return vec![];
+        }
+        self.announced_live_text = question.clone();
+        vec![question]
+    }
+
+    fn set_passthrough(&mut self, on: bool) {
+        if on {
+            let input_had_focus = self.input.has_focus();
+            let pending = self.input.get_value();
+            if !pending.is_empty() {
+                self.set_input("", 0);
+                self.session.send(pending.as_bytes());
+                self.flush_outbox();
+            }
+            self.vi.reset();
+            self.input_label.set_label("Pro&gram input");
+            self.input.hide();
+            self.pane.show(true);
+            self.panel.layout();
+            if input_had_focus {
+                self.pane.set_focus();
+            }
+        } else {
+            let pane_had_focus = self.pane.has_focus();
+            self.input_label.set_label("Co&mmand line");
+            self.pane.hide();
+            self.input.show(true);
+            self.panel.layout();
+            if pane_had_focus {
+                self.input.set_focus();
+            }
+        }
+    }
+
+    fn did_update(&mut self, update: TerminalUpdate) {
+        let key_window = self.is_key_window();
+        if let Some(screen) = update.alternate_screen.clone() {
+            let previous = self.screen_lines.replace(screen.clone());
+            if previous.as_ref() != Some(&screen) {
+                let mut text = String::new();
+                let mut length = 0;
+                for row in &screen {
+                    text.push_str(row);
+                    text.push('\n');
+                    length += utf16_len(row) + 1;
+                }
+                self.rich.set_all(&text, length);
+            }
+            match previous {
+                None => {
+                    self.set_passthrough(true);
+                    self.live_ctrl.change_value("Full-screen program running. The transcript shows its screen.");
+                    if key_window {
+                        self.announcer.announce_now("Full-screen program started", Priority::High);
+                    }
+                }
+                Some(previous) if key_window => {
+                    let s = settings::get();
+                    let mut narration: Option<Vec<String>> = None;
+                    if s.track_cursor {
+                        if let Some(frame) = &update.alternate_frame {
+                            self.narrator.speaks_symbols = s.speak_symbols;
+                            self.narrator.indentation = s.indentation;
+                            self.narrator.repeat_threshold = s.repeat_threshold;
+                            narration = self.narrator.narrate(frame);
+                            if s.indentation == Indentation::Tones {
+                                if let Some(tone) = self.narrator.last_tone {
+                                    tone::play(tone);
+                                }
+                            }
+                        }
+                    }
+                    match narration {
+                        Some(narration) => {
+                            if !narration.is_empty() {
+                                self.announcer.announce_now(&narration.join("\n"), Priority::High);
+                            }
+                        }
+                        None => {
+                            let mut changed = Vec::new();
+                            for (i, row) in screen.iter().enumerate() {
+                                if i >= previous.len() || previous[i] != *row {
+                                    changed.push(row.clone());
+                                    if changed.len() >= 10 {
+                                        break;
+                                    }
+                                }
+                            }
+                            self.announcer.enqueue(changed);
+                        }
+                    }
+                }
+                Some(_) => {}
+            }
+            if let Some(frame) = update.alternate_frame {
+                // The review caret goes where the program's cursor is, quietly, so leaving
+                // the program input to read starts there.
+                let cursor = ScreenText::new(&screen, frame.cursor_row, frame.cursor_col).cursor;
+                self.last_frame = Some(frame);
+                self.move_caret(cursor);
+            }
+            return;
+        }
+
+        if self.screen_lines.take().is_some() {
+            self.narrator.reset();
+            self.last_frame = None;
+            self.set_passthrough(false);
+            let transcript = &self.session.transcript;
+            let text = transcript.text("\n");
+            let length = transcript.length;
+            self.rich.set_all(&text, length);
+            // Redraw the colours too: the screen replaced them.
+            self.move_caret(length);
+            self.rich.scroll_to_end();
+            if key_window {
+                self.announcer.announce_now("Returned to transcript", Priority::High);
+            }
+        }
+
+        self.mirror_edits(&update.edits, &update.edit_styles);
+        self.mirror_appended(&update.new_lines, &update.new_line_styles);
+        let failures: Vec<String> = update
+            .finished_commands
+            .iter()
+            .filter(|b| b.failed())
+            .map(|b| format!("exit code {}", b.exit_code.unwrap_or(0)))
+            .collect();
+        let already = self.announced_live_text.clone();
+        if self.answered.is_some() && !update.new_lines.is_empty() {
+            self.reask_armed = true;
+        }
+        let question = self.live_question(&update);
+        let selected = self.take_selection(&update);
+        let extra: Vec<String> = match &selected {
+            Some(item) => {
+                if key_window {
+                    // Interrupts: what the last arrow press selected is stale now.
+                    self.announcer.discard_pending();
+                    self.announcer.announce_now(item, Priority::High);
+                }
+                failures
+            }
+            None => failures.into_iter().chain(question).collect(),
+        };
+        self.announce_update(&update, extra, &already, selected.is_some());
+
+        // An answered question left showing because nothing has been printed under it yet
+        // is not the current line any more.
+        let live = trim_ws(&update.live_text);
+        let still_asking = !update.live_text_is_fallback && self.reask_armed;
+        let shown = if !live.is_empty() && self.is_answered(live) && !still_asking { String::new() } else { update.live_text.clone() };
+        if shown != self.live_text {
+            self.live_text = shown;
+            self.live_ctrl.change_value(&self.live_text.replace('\n', "\r\n"));
+        }
+
+        let s = settings::get();
+        if s.auto_clear && self.session.transcript.length > s.auto_clear_limit.max(1000) {
+            self.clear_transcript(&format!("[Transcript cleared: it passed {} characters]", s.auto_clear_limit));
+        }
+    }
+
+    /// Empties the transcript, leaving `note` as its only line.
+    fn clear_transcript(&mut self, note: &str) {
+        self.session.clear_transcript();
+        self.news = LineNews::default();
+        self.last_command_offset = None;
+        self.rich.set_all("", 0);
+        self.append_external(&[note.to_string()]);
+    }
+
+    /// Terminal > Clear Transcript.
+    pub fn clear_transcript_now(&mut self) {
+        if self.screen_lines.is_some() {
+            self.announcer.announce_now("Not available while a full-screen program is running", Priority::High);
+            return;
+        }
+        self.clear_transcript("[Transcript cleared]");
+        self.announcer.announce_now("Transcript cleared", Priority::High);
+    }
+
+    /// What the output review shows: the transcript with its commands marked, or the screen
+    /// while a full-screen program has it.
+    pub fn review_snapshot(&self) -> crate::review::Snapshot {
+        let s = settings::get();
+        let level = |l: u8| (l >= crate::review::MIN_LEVEL).then(|| l.min(crate::review::MAX_LEVEL));
+        let (command_level, turn_level) = (level(s.review_command_level), level(s.review_turn_level));
+        let mut commands = std::collections::HashMap::new();
+        let lines = match &self.screen_lines {
+            Some(screen) => screen.clone(),
+            None => {
+                for block in self.navigable_blocks() {
+                    if let Some(level) = command_level {
+                        commands.insert(block.command_line(), level);
+                    }
+                    if let Some(level) = turn_level {
+                        for turn in &block.turns {
+                            commands.insert(turn.command_line(), level);
+                        }
+                    }
+                }
+                self.session.transcript.lines.clone()
+            }
+        };
+        crate::review::Snapshot { source: self.title.clone(), lines, commands }
+    }
+
+    /// Alt+1 to Alt+0: the nth line from the end that has words in it. Blank lines and
+    /// lines drawn only from symbols (rules, box edges) are skipped; box edges are trimmed.
+    pub fn read_recent(&mut self, n: usize) {
+        let said = {
+            let source: &[String] = match &self.screen_lines {
+                Some(screen) => screen,
+                None => &self.session.transcript.lines,
+            };
+            source
+                .iter()
+                .rev()
+                .map(|l| strip_frame(l))
+                .filter(|l| l.chars().any(char::is_alphanumeric))
+                .nth(n.max(1) - 1)
+                .map(collapse_spaces)
+        };
+        let said = said.unwrap_or_else(|| format!("No line {n}"));
+        self.announcer.announce_now(&said, Priority::High);
+    }
+
+    fn did_ring_bell(&mut self) {
+        wxdragon::bell();
+        if self.completion_in_flight.is_some() {
+            return;
+        }
+        let full_screen = self.screen_lines.is_some();
+        let key = self.is_key_window();
+        if full_screen && !settings::get().speak_bell_in_full_screen && key {
+            return;
+        }
+        let detail = if self.live_text.is_empty() || full_screen { String::new() } else { format!(" {}", self.live_text) };
+        if key {
+            self.announcer.announce_now(&format!("Attention.{detail}"), Priority::High);
+        } else {
+            let name = self.title.clone();
+            self.announcer.announce_now(&format!("Attention in {name}.{detail}"), Priority::High);
+        }
+    }
+
+    fn did_terminate(&mut self, code: Option<u32>) {
+        if self.exited {
+            return;
+        }
+        self.exited = true;
+        let message = match code {
+            Some(code) => format!("[Shell exited with code {}]", code as i32),
+            None => "[Shell exited]".to_string(),
+        };
+        if self.screen_lines.is_some() {
+            self.screen_lines = None;
+            self.set_passthrough(false);
+            let text = self.session.transcript.text("\n");
+            let length = self.session.transcript.length;
+            self.rich.set_all(&text, length);
+        }
+        self.append_external(&[message.clone()]);
+        self.live_ctrl.change_value(&message);
+        self.input.enable(false);
+        if self.is_key_window() {
+            self.announcer.announce_now(&format!("{message}. Ctrl+Shift+W closes this tab."), Priority::High);
+        } else {
+            let name = self.title.clone();
+            self.announcer.announce_now(&format!("Shell exited in {name}"), Priority::High);
+        }
+    }
+
+    // -- Menu actions ---------------------------------------------------------------------
+
+    pub fn focus_transcript(&mut self) {
+        if self.screen_lines.is_none() && self.session.has_command_markers() {
+            if let Some(block) = self.navigable_blocks().pop() {
+                let target = block.turns.last().cloned().unwrap_or(block);
+                self.land_on(&target);
+                return;
+            }
+        }
+        let offset = self.last_command_offset.unwrap_or_else(|| self.last_line_start());
+        self.land_caret(offset, None);
+    }
+
+    pub fn focus_command_line(&mut self) {
+        if self.screen_lines.is_some() {
+            self.pane.set_focus();
+        } else {
+            self.input.set_focus();
+        }
+    }
+
+    pub fn focus_current_line(&mut self) {
+        self.live_ctrl.set_focus();
+    }
+
+    pub fn go_to_end(&mut self) {
+        let offset = self.last_line_start();
+        self.land_caret(offset, None);
+    }
+
+    pub fn read_current_line(&mut self) {
+        if self.last_frame.is_some() {
+            self.read_cursor(CursorUnit::Line);
+            return;
+        }
+        let text = if self.live_text.is_empty() { "Current line is empty".to_string() } else { self.live_text.clone() };
+        self.announcer.announce_now(&text, Priority::High);
+    }
+
+    /// Says the line, word or character at the cursor again: the program's cursor while one
+    /// has the screen, otherwise the command line's caret.
+    pub fn read_cursor(&mut self, unit: CursorUnit) {
+        let s = settings::get();
+        let mut reader = self.narrator.clone();
+        reader.speaks_symbols = s.speak_symbols;
+        reader.indentation = s.indentation;
+        reader.repeat_threshold = s.repeat_threshold;
+        let said = if let Some(frame) = &self.last_frame {
+            let reading = reader.reading(frame);
+            match unit {
+                CursorUnit::Line => {
+                    if let (Some(tone), Indentation::Tones) = (reading.tone, s.indentation) {
+                        tone::play(tone);
+                    }
+                    reading.line
+                }
+                CursorUnit::Word => reading.word,
+                CursorUnit::Character => reading.character,
+            }
+        } else {
+            let text = self.input.get_value();
+            let chars: Vec<char> = text.chars().collect();
+            let caret = self.input_caret();
+            match unit {
+                CursorUnit::Line => {
+                    if chars.is_empty() { "blank".into() } else { reader.phrase(&text) }
+                }
+                CursorUnit::Word => reader.phrase(&ScreenNarrator::word(caret, &chars)),
+                CursorUnit::Character => ScreenNarrator::character(caret, &chars),
+            }
+        };
+        self.announcer.announce_now(&said, Priority::High);
+    }
+
+    pub fn repeat_last(&mut self) {
+        self.announcer.repeat_last();
+    }
+
+    pub fn toggle_speak_output(&mut self) {
+        self.announcer.enabled = !self.announcer.enabled;
+        let said = if self.announcer.enabled { "Speak output on" } else { "Speak output off" };
+        self.announcer.announce_now(said, Priority::High);
+    }
+
+    pub fn reset_narrator(&mut self) {
+        self.narrator.reset();
+    }
+
+    pub fn interrupt(&mut self) {
+        self.send_bytes(&[0x03]);
+    }
+
+    pub fn send_escape(&mut self) {
+        self.send_bytes(&[0x1b]);
+    }
+
+    pub fn send_shift_tab(&mut self) {
+        self.send_bytes(b"\x1b[Z");
+    }
+
+    pub fn set_colors(&mut self, on: bool) {
+        self.rich.colors = on;
+    }
+
+    /// Finds `text` in the transcript, forward or back from the caret, wrapping around.
+    pub fn find(&mut self, text: &str, forward: bool) {
+        self.find_text = text.to_string();
+        let needle = text.to_lowercase();
+        if needle.is_empty() {
+            return;
+        }
+        let lines: Vec<String> = match &self.screen_lines {
+            Some(screen) => screen.clone(),
+            None => self.session.transcript.lines.clone(),
+        };
+        if lines.is_empty() {
+            return;
+        }
+        let mut offsets = Vec::with_capacity(lines.len());
+        let mut offset = 0;
+        for line in &lines {
+            offsets.push(offset);
+            offset += utf16_len(line) + 1;
+        }
+        let (start, end) = self.rich.selection();
+        let here = match offsets.binary_search(&start) {
+            Ok(i) => i,
+            Err(i) => i.saturating_sub(1),
+        };
+        let within = start - offsets[here];
+        let n = lines.len();
+        // The caret's own line first (past the current match), then the rest, wrapping.
+        for step in 0..=n {
+            let index = if forward { (here + step) % n } else { (here + n - step % n) % n };
+            let lower = lines[index].to_lowercase();
+            let found = if step == 0 {
+                if forward {
+                    let skip = utf16_to_byte(&lines[index], (end - offsets[here]).max(within + 1).min(utf16_len(&lines[index])));
+                    lower.get(skip..).and_then(|rest| rest.find(&needle)).map(|p| p + skip)
+                } else {
+                    let limit = utf16_to_byte(&lines[index], within);
+                    lower.get(..limit).and_then(|head| head.rfind(&needle))
+                }
+            } else if forward {
+                lower.find(&needle)
+            } else {
+                lower.rfind(&needle)
+            };
+            if let Some(byte) = found {
+                if step == n && index == here {
+                    // Wrapped all the way round to where we started.
+                }
+                let from = offsets[index] + utf16_len(&lines[index][..byte.min(lines[index].len())]);
+                let to = from + utf16_len(text);
+                self.rich.set_selection(from, to);
+                self.transcript_ctrl.set_focus();
+                let line = collapse_spaces(&lines[index]);
+                self.quiet_generation += 1;
+                let generation = self.quiet_generation;
+                self.after(Duration::from_millis(100), Scheduled::Announce { generation, text: line });
+                return;
+            }
+        }
+        self.announcer.announce_now(&format!("{text} not found"), Priority::High);
+    }
+}
+
+fn utf16_to_byte(text: &str, units: usize) -> usize {
+    let mut count = 0;
+    for (byte, c) in text.char_indices() {
+        if count >= units {
+            return byte;
+        }
+        count += c.len_utf16();
+    }
+    text.len()
+}
+
+/// A window title as worth hearing. Console programs on Windows set the title to their own
+/// full path ("C:\Program Files\...\pwsh.exe"): that is said as the program's name.
+fn short_title(title: &str) -> String {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return "AccessTerm".into();
+    }
+    let (prefix, rest) = match trimmed.split_once(": ") {
+        Some((p, r)) if r.contains('\\') => (format!("{p}: "), r),
+        _ => (String::new(), trimmed),
+    };
+    let is_exe_path = rest.contains('\\') && rest.to_lowercase().ends_with(".exe");
+    if is_exe_path {
+        let name = rest.rsplit('\\').next().unwrap_or(rest);
+        let stem = &name[..name.len() - 4];
+        return format!("{prefix}{stem}");
+    }
+    trimmed.to_string()
+}
+
+/// Whether a committed line is `command` coming back: the command on its own, or a prompt
+/// with the command typed on the end of it. The prompt has to end the way prompts do -- a
+/// ">", "$", "%" and so on, then a space -- so a line merely ending in the same word is not
+/// mistaken for it.
+/// Characters a menu puts before the item that is selected.
+const SELECTION_MARKERS: &[char] = &['>', '\u{276f}', '\u{203a}', '\u{25b6}', '\u{25ba}', '\u{2192}', '\u{25cf}', '\u{25c9}', '\u{25c6}', '*', '\u{279c}', '\u{25b8}', '\u{00bb}', '\u{2b9e}', '\u{2771}'];
+
+/// A line without the box it is drawn in: box-drawing characters, bars and spaces at
+/// either end.
+fn strip_frame(s: &str) -> &str {
+    s.trim_matches(|c: char| c.is_whitespace() || c == '|' || ('\u{2500}'..='\u{257f}').contains(&c))
+}
+
+fn selection_marker(line: &str) -> Option<char> {
+    strip_frame(line).chars().next().filter(|c| SELECTION_MARKERS.contains(c))
+}
+
+fn leading_spaces(line: &str) -> usize {
+    line.chars().take_while(|c| *c == ' ').count()
+}
+
+/// Of the lines a menu redrew, the one now selected: the one that gained the marker, or,
+/// when two lines traded places, the one that moved left (a marker took its padding).
+fn selected_item(edits: &[crate::transcript::Edit]) -> Option<String> {
+    let gained = edits.iter().find(|e| selection_marker(&e.text).is_some() && selection_marker(&e.old) != selection_marker(&e.text));
+    let moved = || {
+        if edits.len() != 2 {
+            return None;
+        }
+        edits.iter().find(|e| leading_spaces(&e.text) < leading_spaces(&e.old) && trim_ws(&e.text) != trim_ws(&e.old))
+    };
+    let edit = gained.or_else(moved)?;
+    let text = strip_frame(&edit.text).trim_start_matches(SELECTION_MARKERS);
+    let text = collapse_spaces(trim_ws(text));
+    if text.is_empty() { None } else { Some(text) }
+}
+
+/// Whether the current line reads as a question waiting for an answer.
+fn looks_like_question(text: &str) -> bool {
+    let text = text.trim_end();
+    !text.is_empty() && matches!(text.chars().last(), Some('?' | ':' | ']' | ')'))
+}
+
+fn is_echo(line: &str, command: &str) -> bool {
+    let text = trim_ws(line);
+    if text == command {
+        return true;
+    }
+    let Some(prompt) = text.strip_suffix(command) else { return false };
+    let Some(prompt) = prompt.strip_suffix(' ') else { return false };
+    matches!(prompt.chars().last(), Some('%' | '$' | '#' | '>' | ':' | '\u{276f}'))
+}
+
+/// The token the caret sits at the end of: the word a completion just produced.
+fn completed_word(buffer: &str, cursor: usize) -> String {
+    let c: Vec<char> = buffer.chars().collect();
+    let mut end = cursor.min(c.len());
+    while end > 0 && c[end - 1].is_whitespace() {
+        end -= 1;
+    }
+    let mut start = end;
+    while start > 0 && !c[start - 1].is_whitespace() {
+        start -= 1;
+    }
+    c[start..end].iter().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transcript::Edit;
+
+    fn edit(old: &str, text: &str) -> Edit {
+        Edit { line: 0, location: 0, length: 0, text: text.into(), old: old.into() }
+    }
+
+    #[test]
+    fn selection_is_the_line_that_gained_the_marker() {
+        let edits = vec![edit("\u{276f} 1. Yes", "  1. Yes"), edit("  2. No", "\u{276f} 2. No")];
+        assert_eq!(selected_item(&edits).as_deref(), Some("2. No"));
+        let boxed = vec![edit("\u{2502} > Allow   \u{2502}", "\u{2502}   Allow   \u{2502}"), edit("\u{2502}   Deny    \u{2502}", "\u{2502} > Deny    \u{2502}")];
+        assert_eq!(selected_item(&boxed).as_deref(), Some("Deny"));
+        assert_eq!(selected_item(&[edit("Downloading 10%", "Downloading 20%")]), None);
+    }
+
+    #[test]
+    fn frames_and_questions() {
+        assert_eq!(strip_frame("\u{2502} hello \u{2502}"), "hello");
+        assert_eq!(strip_frame("\u{256d}\u{2500}\u{2500}\u{256e}"), "");
+        assert!(looks_like_question("Continue? [y/N] "));
+        assert!(looks_like_question("Password:"));
+        assert!(!looks_like_question("? for shortcuts"));
+    }
+
+    #[test]
+    fn echo_matching() {
+        assert!(is_echo("PS C:\\Users\\me> dir", "dir"));
+        assert!(is_echo("dir", "dir"));
+        assert!(!is_echo("the dir", "dir"));
+        assert_eq!(completed_word("git checkout ", 13), "checkout");
+        assert_eq!(char_index("a😀b", 3), 2);
+        assert_eq!(utf16_index("a😀b", 2), 3);
+        assert_eq!(short_title(r"C:\Program Files\WindowsApps\Microsoft.PowerShell_7.7.0.0_x64__8wekyb3d8bbwe\pwsh.exe"), "pwsh");
+        assert_eq!(short_title(r"Administrator: C:\Windows\system32\cmd.exe"), "Administrator: cmd");
+        assert_eq!(short_title("vim x.txt"), "vim x.txt");
+    }
+}
