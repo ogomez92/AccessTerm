@@ -35,6 +35,32 @@ from the transcript to the command line.
 Typing a character while the transcript has focus puts it on the command line and moves you
 there, so you can start typing a command from anywhere.
 
+## Starting in a folder, from anywhere
+
+AccessTerm takes a folder (or a file, meaning its folder) and a command on its command line, so
+it can be started from a shortcut, the Run dialog, another terminal, Explorer's "Open with",
+or by dropping a folder or file on accessterm.exe:
+
+```
+accessterm [folder or file] [options]
+  -d, --dir <folder>     start in this folder (a file means its folder)
+  -c, --command <text>   run this command once the shell is ready
+  -s, --shell <shell>    pwsh, powershell, cmd, wsl, or a command line, for this launch
+  -- <command words>     everything after -- is the command
+  -h, --help             the help
+  -v, --version          the version
+```
+
+For example `accessterm .`, `accessterm C:\Projects\site -c "npm run dev"`,
+`accessterm --shell cmd --dir %USERPROFILE%\Downloads` or `accessterm C:\Repos\app -- git
+status`. A relative folder is taken from where AccessTerm was started, and `%NAME%` is expanded,
+as a shortcut or the Run dialog would pass it. The command is sent as if you had typed it, once
+PowerShell has drawn its first prompt (other shells get a moment to start), so it is in the
+transcript and the history like any other. Only the first terminal is started this way; tabs and
+windows opened afterwards start in your home folder with your usual shell. A folder that does not
+exist, or an option AccessTerm does not know, is reported (in the console it was started from,
+or in a message box) and nothing opens.
+
 ## Windows and tabs
 
 File > New Window (Ctrl+Shift+N) opens another terminal window; File > New Tab (Ctrl+Shift+T)
@@ -329,7 +355,7 @@ from the command line (`--replace` to replace them), and lists the result.
 
 ## Installing a build
 
-`.\deploy.ps1` builds a release and copies accessterm.exe, nvdaControllerClient.dll, this
+`.\deploy.ps1` builds a release (into CARGO_TARGET_DIR, when that is set, as cargo does) and copies accessterm.exe, nvdaControllerClient.dll, this
 README and the licence to %USERPROFILE%\stuff\software\accessterm. `-NoBuild` copies the
 last build; `-Destination <folder>` copies somewhere else. Close AccessTerm running from there
 first: Windows will not replace a running program.

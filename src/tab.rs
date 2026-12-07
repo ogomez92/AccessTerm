@@ -97,6 +97,8 @@ pub struct Tab {
     selection_due: Option<Instant>,
     /// Whether the transcript has had focus yet, so Ctrl+1 knows where the caret was left.
     transcript_visited: bool,
+    /// A command from the command line, run once the shell is ready, and when it was asked.
+    pending_command: Option<(String, Instant)>,
 }
 
 fn is_blank(s: &str) -> bool {
@@ -160,7 +162,7 @@ fn with_tab<R>(weak: &Weak<RefCell<Tab>>, f: impl FnOnce(&mut Tab) -> R) -> Opti
 }
 
 impl Tab {
-    pub fn new(parent: &Notebook, frame_hwnd: isize) -> Rc<RefCell<Tab>> {
+    pub fn new(parent: &Notebook, frame_hwnd: isize, launch: crate::launch::Launch) -> Rc<RefCell<Tab>> {
         let panel = Panel::builder(parent).build();
         let sizer = BoxSizer::builder(Orientation::Vertical).build();
 
@@ -201,7 +203,11 @@ impl Tab {
         let dark = crate::app::is_dark();
         let rich = RichText::new(transcript_ctrl.get_handle(), dark);
 
-        let command = shell::shell_command();
+        let command = match &launch.shell {
+            Some(name) => shell::shell_command_named(name),
+            None => shell::shell_command(),
+        };
+        let start_dir = launch.dir.clone().unwrap_or_else(shell::home_dir);
         let history = if command.kind == ShellKind::PowerShell { shell::load_history() } else { Vec::new() };
         let pty_events = Arc::new(Mutex::new(VecDeque::new()));
 
@@ -244,6 +250,7 @@ impl Tab {
             reask_armed: false,
             selection_due: None,
             transcript_visited: false,
+            pending_command: launch.command.clone().filter(|c| !c.trim().is_empty()).map(|c| (c, Instant::now())),
         }));
 
         Self::bind_events(&tab);
@@ -251,15 +258,16 @@ impl Tab {
         {
             let mut t = tab.borrow_mut();
             t.rich.colors = settings::get().show_colors;
+            let folder = launch.dir.as_ref().map(|d| format!(" Folder: {}.", d.display())).unwrap_or_default();
             t.append_external(&[format!(
-                "AccessTerm ready. Shell: {}. Ctrl+1 transcript, Ctrl+2 command line.",
+                "AccessTerm ready. Shell: {}.{folder} Ctrl+1 transcript, Ctrl+2 command line.",
                 command.display_name
             )]);
             let sink_events = pty_events.clone();
             let spawned = Pty::spawn(
                 &command.command_line,
                 &shell::environment(),
-                &shell::home_dir(),
+                &start_dir,
                 COLS as i16,
                 ROWS as i16,
                 Box::new(move |event| {
@@ -467,8 +475,31 @@ impl Tab {
             self.completion_deadline = None;
             self.completion_in_flight = None;
         }
+        self.run_pending_command(now);
         self.flush_outbox();
         self.announcer.tick(now);
+    }
+
+    /// The command the command line gave, as if typed and sent, once the shell is at its
+    /// first prompt: PowerShell says when; other shells get a moment to start. It is not kept
+    /// waiting forever if the shell never says.
+    fn run_pending_command(&mut self, now: Instant) {
+        let Some((_, asked)) = &self.pending_command else { return };
+        if self.exited {
+            self.pending_command = None;
+            return;
+        }
+        let waited = now.duration_since(*asked);
+        let ready = self.session.prompt_ready()
+            || (!self.session.has_command_markers() && waited > Duration::from_millis(1500))
+            || waited > Duration::from_secs(15);
+        if !ready {
+            return;
+        }
+        let (text, _) = self.pending_command.take().unwrap();
+        let chars = text.chars().count();
+        self.set_input(&text, chars);
+        self.submit();
     }
 
     fn flush_outbox(&mut self) {

@@ -92,10 +92,16 @@ fn windows() -> Vec<Rc<TermWindow>> {
     WINDOWS.with(|w| w.borrow().clone())
 }
 
-pub fn start() {
+thread_local! {
+    /// What the command line asked for, kept for the first terminal of the first window.
+    static FIRST_LAUNCH: RefCell<Option<crate::launch::Launch>> = const { RefCell::new(None) };
+}
+
+pub fn start(launch: crate::launch::Launch) {
     if let Some(app) = wxdragon::get_app_instance() {
         app.set_exit_on_frame_delete(false);
     }
+    FIRST_LAUNCH.with(|l| *l.borrow_mut() = Some(launch));
     open_window();
 }
 
@@ -330,7 +336,8 @@ impl TermWindow {
     }
 
     fn add_tab(&self) {
-        let tab = Tab::new(&self.notebook, self.hwnd);
+        let launch = FIRST_LAUNCH.with(|l| l.borrow_mut().take()).unwrap_or_default();
+        let tab = Tab::new(&self.notebook, self.hwnd, launch);
         let panel = tab.borrow().panel;
         let title = tab.borrow().title.clone();
         self.tabs.borrow_mut().push(tab.clone());

@@ -5,6 +5,7 @@ mod announcer;
 mod app;
 mod keymap;
 mod keys;
+mod launch;
 mod narrator;
 mod pty;
 mod replay;
@@ -61,9 +62,46 @@ fn main() {
         let _ = wxdragon::main(|_| app::review_selftest());
         return;
     }
-    let _ = wxdragon::main(|_| {
-        app::start();
+    // Anything else on the command line is for this launch: a folder, a command, a shell.
+    let cwd = std::env::current_dir().unwrap_or_else(|_| shell::home_dir());
+    let launch = match launch::parse(&args[1..], &cwd) {
+        Ok(launch::Parsed::Run(launch)) => launch,
+        Ok(launch::Parsed::Help) => {
+            tell(launch::USAGE, false);
+            return;
+        }
+        Ok(launch::Parsed::Version) => {
+            tell(&format!("AccessTerm {}", shell::VERSION), false);
+            return;
+        }
+        Err(problem) => {
+            tell(&format!("{problem}\n\n{}", launch::USAGE), true);
+            std::process::exit(2);
+        }
+    };
+    let _ = wxdragon::main(move |_| {
+        app::start(launch.clone());
     });
+}
+
+/// Says something about the command line: in the console AccessTerm was started from, or, when
+/// there is none (a shortcut, Explorer, the Run dialog), in a message box.
+fn tell(text: &str, problem: bool) {
+    if attach_console() {
+        if problem {
+            eprintln!("{text}");
+        } else {
+            println!("{text}");
+        }
+        return;
+    }
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MessageBoxW};
+    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+    let (body, title) = (wide(text), wide("AccessTerm"));
+    let icon = if problem { MB_ICONWARNING } else { MB_ICONINFORMATION };
+    unsafe {
+        MessageBoxW(std::ptr::null_mut(), body.as_ptr(), title.as_ptr(), MB_OK | icon);
+    }
 }
 
 /// `accessterm --import-keywords <file> [--replace]`: adds the output review keywords in a
@@ -110,9 +148,7 @@ fn import_keywords(path: Option<&str>, replace: bool) -> i32 {
 
 /// A GUI program has no console of its own; for the diagnostic modes, print to the console
 /// it was started from.
-fn attach_console() {
+fn attach_console() -> bool {
     use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
-    unsafe {
-        AttachConsole(ATTACH_PARENT_PROCESS);
-    }
+    unsafe { AttachConsole(ATTACH_PARENT_PROCESS) != 0 }
 }

@@ -409,6 +409,11 @@ impl Session {
         self.raw_blocks.last().is_some_and(|b| b.did_run && !b.is_finished)
     }
 
+    /// Whether the shell is at a prompt it has finished drawing, waiting for a command.
+    pub fn prompt_ready(&self) -> bool {
+        self.raw_blocks.last().is_some_and(|b| !b.did_run && !b.is_finished && b.command_line.is_some())
+    }
+
     pub fn has_command_markers(&self) -> bool {
         !self.raw_blocks.is_empty()
     }

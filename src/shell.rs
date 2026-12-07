@@ -80,10 +80,26 @@ fn quote_if_needed(path: &Path) -> String {
 /// The command line to start, from the setting: "pwsh", "powershell", "cmd", "wsl", or a
 /// command line of the user's own.
 pub fn shell_command() -> ShellCommand {
-    let mut setting = settings::get().shell;
+    shell_command_named(&settings::get().shell)
+}
+
+/// The command line for a shell named as the setting names it, or for a command line; empty
+/// for the default. The command line's --shell uses this.
+pub fn shell_command_named(name: &str) -> ShellCommand {
+    let mut setting = name.trim().to_string();
+    if setting.eq_ignore_ascii_case("powershell7") || setting.eq_ignore_ascii_case("pwsh.exe") {
+        setting = "pwsh".into();
+    }
     if setting.is_empty() {
         setting = if find_on_path("pwsh.exe").is_some() { "pwsh".into() } else { "powershell".into() };
     }
+    let setting = match setting.to_ascii_lowercase().as_str() {
+        "pwsh" | "powershell" | "cmd" | "wsl" => setting.to_ascii_lowercase(),
+        "powershell.exe" => "powershell".into(),
+        "cmd.exe" => "cmd".into(),
+        "wsl.exe" => "wsl".into(),
+        _ => setting,
+    };
     let script = prepare_integration();
     let load = |exe: PathBuf, name: &str| -> ShellCommand {
         let command_line = match &script {

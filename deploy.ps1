@@ -19,7 +19,9 @@ if (-not $NoBuild) {
     }
 }
 
-$release = Join-Path $root 'target\release'
+# Where cargo put the build: CARGO_TARGET_DIR if it is set, as cargo itself does.
+$targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $root 'target' }
+$release = Join-Path $targetDir 'release'
 $files = @(
     (Join-Path $release 'accessterm.exe'),
     (Join-Path $release 'nvdaControllerClient.dll'),
