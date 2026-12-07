@@ -88,12 +88,22 @@ pub fn run(parent: &Frame) -> Option<Changes> {
         .with_value(s.track_selection)
         .build();
     sizer.add(&track_selection, 0, SizerFlag::All, 6);
+    let speak_prompt = CheckBox::builder(&general)
+        .with_label("Speak the &prompt when a command finishes")
+        .with_value(s.speak_prompt)
+        .build();
+    sizer.add(&speak_prompt, 0, SizerFlag::All, 6);
+    let add_periods = CheckBox::builder(&general)
+        .with_label("&Add a period to spoken lines that do not end in punctuation")
+        .with_value(s.add_periods)
+        .build();
+    sizer.add(&add_periods, 0, SizerFlag::All, 6);
     let auto_clear = CheckBox::builder(&general)
-        .with_label("&Clear the transcript automatically when it gets too long")
+        .with_label("&Trim the oldest output when the transcript gets too long")
         .with_value(s.auto_clear)
         .build();
     sizer.add(&auto_clear, 0, SizerFlag::All, 6);
-    let limit_label = StaticText::builder(&general).with_label("Clear when it passes this many c&haracters:").build();
+    let limit_label = StaticText::builder(&general).with_label("Trim when it passes this many c&haracters:").build();
     let limit = SpinCtrl::builder(&general)
         .with_range(1_000, 100_000_000)
         .with_initial_value(s.auto_clear_limit.clamp(1_000, 100_000_000) as i32)
@@ -149,8 +159,25 @@ pub fn run(parent: &Frame) -> Option<Changes> {
         .with_value(s.review_strip_drawing)
         .build();
     sizer.add(&strip_drawing, 0, SizerFlag::All, 6);
+    let strip_timestamps = CheckBox::builder(&output)
+        .with_label("Remove &dates and times")
+        .with_value(s.review_strip_timestamps)
+        .build();
+    sizer.add(&strip_timestamps, 0, SizerFlag::All, 6);
     let blank_lines = CheckBox::builder(&output).with_label("&Keep blank lines").with_value(s.review_keep_blank_lines).build();
     sizer.add(&blank_lines, 0, SizerFlag::All, 6);
+    let line_numbers = CheckBox::builder(&output)
+        .with_label("Show line &numbers")
+        .with_value(s.review_show_line_numbers)
+        .build();
+    sizer.add(&line_numbers, 0, SizerFlag::All, 6);
+    let max_lines_label = StaticText::builder(&output).with_label("Keep only the most recent &lines (0 for all):").build();
+    let max_lines = SpinCtrl::builder(&output)
+        .with_range(0, 100_000)
+        .with_initial_value(s.review_max_lines.min(100_000) as i32)
+        .with_size(Size::new(120, -1))
+        .build();
+    row(&sizer, &max_lines_label, &max_lines);
     finish(&notebook, &output, sizer, "Output Review");
 
     // -- Review keywords -----------------------------------------------------------------
@@ -200,6 +227,8 @@ pub fn run(parent: &Frame) -> Option<Changes> {
             n.vi_command_line = vi.get_value();
             n.show_colors = colors.get_value();
             n.track_selection = track_selection.get_value();
+            n.speak_prompt = speak_prompt.get_value();
+            n.add_periods = add_periods.get_value();
             n.auto_clear = auto_clear.get_value();
             n.auto_clear_limit = limit.value().max(1_000) as usize;
             n.track_cursor = track_cursor.get_value();
@@ -217,6 +246,9 @@ pub fn run(parent: &Frame) -> Option<Changes> {
             n.review_turn_level = turn_level.get_selection().unwrap_or(1).min(6) as u8;
             n.review_strip_drawing = strip_drawing.get_value();
             n.review_keep_blank_lines = blank_lines.get_value();
+            n.review_strip_timestamps = strip_timestamps.get_value();
+            n.review_show_line_numbers = line_numbers.get_value();
+            n.review_max_lines = max_lines.value().max(0) as usize;
             n.keywords = keywords.borrow().clone();
             n.key_bindings = overrides;
         });

@@ -26,17 +26,27 @@ pub struct Settings {
     pub show_colors: bool,
     /// The shell to start: "pwsh", "powershell", "cmd", or a full command line.
     pub shell: String,
-    /// Empty the transcript when it grows past `auto_clear_limit` characters.
+    /// Trim the oldest lines when the transcript grows past `auto_clear_limit` characters.
     pub auto_clear: bool,
     pub auto_clear_limit: usize,
     /// In a program that is not full screen, Up and Down through a menu say only the item
     /// that became selected, not every line the program redrew.
     pub track_selection: bool,
+    /// Say the new prompt when a command finishes.
+    pub speak_prompt: bool,
+    /// End each spoken line that has no punctuation of its own with a period, so lines are
+    /// heard as lines and not run together.
+    pub add_periods: bool,
     /// Lines these match become headings in the output review.
     pub keywords: Vec<crate::review::Keyword>,
     /// Take progress bars and line drawing out of the output review.
     pub review_strip_drawing: bool,
     pub review_keep_blank_lines: bool,
+    /// Take dates and times out of the output review.
+    pub review_strip_timestamps: bool,
+    pub review_show_line_numbers: bool,
+    /// The most lines the output review keeps, the newest; 0 for all.
+    pub review_max_lines: usize,
     /// The heading level commands become in the output review; 0 for none.
     pub review_command_level: u8,
     /// The heading level a turn inside a command (a Claude Code question) becomes; 0 for none.
@@ -59,9 +69,14 @@ impl Default for Settings {
             auto_clear: true,
             auto_clear_limit: 100_000,
             track_selection: true,
+            speak_prompt: true,
+            add_periods: true,
             keywords: crate::review::default_keywords(),
             review_strip_drawing: true,
             review_keep_blank_lines: true,
+            review_strip_timestamps: true,
+            review_show_line_numbers: false,
+            review_max_lines: 0,
             review_command_level: 1,
             review_turn_level: 1,
             key_bindings: std::collections::BTreeMap::new(),

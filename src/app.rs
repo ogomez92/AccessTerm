@@ -41,12 +41,10 @@ mod id {
     pub const COPY_ALL: i32 = 5016;
     pub const FOCUS_TRANSCRIPT: i32 = 5020;
     pub const FOCUS_COMMAND: i32 = 5021;
-    pub const FOCUS_LIVE: i32 = 5022;
     pub const GO_TO_END: i32 = 5023;
     pub const PREVIOUS_COMMAND: i32 = 5024;
     pub const NEXT_COMMAND: i32 = 5025;
     pub const COPY_OUTPUT: i32 = 5026;
-    pub const READ_LINE: i32 = 5027;
     pub const SPEAK_OUTPUT: i32 = 5028;
     pub const VI_MODE: i32 = 5029;
     pub const TRACK_CURSOR: i32 = 5030;
@@ -161,7 +159,6 @@ fn build_menu_bar() -> MenuBar {
     let terminal = Menu::builder()
         .append_item(id::FOCUS_TRANSCRIPT, &k("focus_transcript", "Focus &Transcript"), "")
         .append_item(id::FOCUS_COMMAND, &k("focus_command", "Focus &Command Line"), "")
-        .append_item(id::FOCUS_LIVE, &k("focus_live", "Focus C&urrent Line"), "")
         .append_item(id::GO_TO_END, &k("go_to_end", "Go to &End of Transcript"), "")
         .append_item(id::REVIEW_OUTPUT, &k("review_output", "Revie&w Output"), "All the output as a web page, commands and keyword lines as headings")
         .append_separator()
@@ -169,7 +166,6 @@ fn build_menu_bar() -> MenuBar {
         .append_item(id::NEXT_COMMAND, &k("next_command", "&Next Command"), "")
         .append_item(id::COPY_OUTPUT, &k("copy_output", "Copy &Output of This Command"), "")
         .append_separator()
-        .append_item(id::READ_LINE, &k("read_line", "&Read Current Line"), "")
         .append_check_item(id::SPEAK_OUTPUT, &k("speak_output", "&Speak Output"), "")
         .append_check_item(id::VI_MODE, &k("vi_mode", "&Vi-Style Command Line Editing"), "")
         .append_check_item(id::SHOW_COLORS, &k("show_colors", "Show Co&lors"), "Draw the colours programs ask for in new output")
@@ -425,12 +421,10 @@ impl TermWindow {
             id::COPY_ALL => self.with_active(|t| t.copy_all()),
             id::FOCUS_TRANSCRIPT => self.with_active(|t| t.focus_transcript()),
             id::FOCUS_COMMAND => self.with_active(|t| t.focus_command_line()),
-            id::FOCUS_LIVE => self.with_active(|t| t.focus_current_line()),
             id::GO_TO_END => self.with_active(|t| t.go_to_end()),
             id::PREVIOUS_COMMAND => self.with_active(|t| t.step_command(-1)),
             id::NEXT_COMMAND => self.with_active(|t| t.step_command(1)),
             id::COPY_OUTPUT => self.with_active(|t| t.copy_block_output()),
-            id::READ_LINE => self.with_active(|t| t.read_current_line()),
             id::READ_CURSOR_LINE => self.with_active(|t| t.read_cursor(CursorUnit::Line)),
             id::READ_WORD => self.with_active(|t| t.read_cursor(CursorUnit::Word)),
             id::READ_CHARACTER => self.with_active(|t| t.read_cursor(CursorUnit::Character)),
@@ -641,10 +635,11 @@ impl TermWindow {
     }
 }
 
-/// A standard warning with a go-ahead button and Cancel, Cancel the default.
+/// A standard warning with a go-ahead button and Cancel. The go-ahead button has focus, since
+/// asking to close is what led here: Enter closes, Escape cancels.
 fn ask(parent: &Frame, message: &str, go_ahead: &str) -> bool {
     let dialog = MessageDialog::builder(parent, message, "AccessTerm")
-        .with_style(MessageDialogStyle::OK | MessageDialogStyle::Cancel | MessageDialogStyle::IconWarning | MessageDialogStyle::CancelDefault)
+        .with_style(MessageDialogStyle::OK | MessageDialogStyle::Cancel | MessageDialogStyle::IconWarning)
         .build();
     dialog.set_ok_cancel_labels(go_ahead, "Cancel");
     dialog.show_modal() == ID_OK
@@ -865,7 +860,13 @@ fn review_window() -> Rc<Review> {
 
 fn show_review(owner: isize, snapshot: &review::Snapshot) {
     let s = settings::get();
-    let options = review::Options { strip_drawing: s.review_strip_drawing, keep_blank_lines: s.review_keep_blank_lines };
+    let options = review::Options {
+        strip_drawing: s.review_strip_drawing,
+        strip_timestamps: s.review_strip_timestamps,
+        keep_blank_lines: s.review_keep_blank_lines,
+        show_line_numbers: s.review_show_line_numbers,
+        max_lines: s.review_max_lines,
+    };
     let rendered = review::render(snapshot, &s.keywords, &options, &local_time());
     let window = review_window();
     window.owner.set(owner);

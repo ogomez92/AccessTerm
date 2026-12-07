@@ -47,7 +47,9 @@ impl ReplaySink {
         if !already.is_empty() {
             lines.retain(|l| trim_ws(l) != already);
         }
-        let question = self.live_question(update);
+        // As the app does: the current line is often the last line printed, said once.
+        let question: Vec<String> =
+            self.live_question(update).into_iter().filter(|q| !lines.iter().any(|l| trim_ws(l) == trim_ws(q))).collect();
         self.announced.extend(lines.into_iter().chain(question).map(|l| prompt_default_spoken(&l)));
     }
 

@@ -15,18 +15,19 @@ completion rely on escape sequences that Windows 11's console host passes throug
 
 ## What the window looks like
 
-Three areas, top to bottom. Ctrl+1, Ctrl+3 and Ctrl+2 move between them from anywhere, and
-Tab moves through them in order from the transcript.
+Two areas, top to bottom. Ctrl+1 and Ctrl+2 move between them from anywhere, and Tab moves
+from the transcript to the command line.
 
 1. **Transcript** (a read-only multi-line text field). Everything that has been printed, one
    line per logical line. Long lines that wrapped on screen are joined back into a single line,
    and the text does not wrap in the field either, so Up and Down always move one whole line.
    Read it with the arrow keys as you would any document -- no review cursor, no interaction
    mode. When a program repaints a line it already printed, that line is rewritten where it is
-   instead of appearing twice. Either way, your caret stays on the text it was on.
-2. **Current line** (read-only). The line the program has not finished printing yet: usually
-   the shell prompt, a half-printed line, a progress indicator, or a program's question.
-3. **Command line** (an ordinary edit field). Type here and press Enter to send. Everything a
+   instead of appearing twice. Either way, your caret stays on the text it was on. The last
+   line is always the one the cursor is on -- the shell prompt, a half-printed line, a
+   progress indicator, or a program's question -- and it is rewritten as it changes: when you
+   run a command, the prompt line becomes the prompt with your command after it.
+2. **Command line** (an ordinary edit field). Type here and press Enter to send. Everything a
    Windows edit field does works: the caret, Ctrl+arrows by word, Shift to select, Ctrl+Z,
    Ctrl+Backspace, accented characters and input methods. Your screen reader reads it with its
    own typing echo and caret settings.
@@ -59,16 +60,14 @@ shell and to programs.
 | Ctrl+Shift+T | New tab |
 | Ctrl+Shift+W | Close tab |
 | Ctrl+Tab, Ctrl+Shift+Tab | Next and previous tab |
-| Ctrl+1 | Focus the transcript, caret on the last command you ran |
+| Ctrl+1 | Focus the transcript, caret where you left it (the last line the first time) |
 | Ctrl+2 | Focus the command line (or program input) |
-| Ctrl+3 | Focus the current line |
 | Ctrl+Shift+E | Go to the end of the transcript |
 | Alt+Up, Alt+Down | Previous and next command |
 | Ctrl+Shift+O | Copy the output of the command the caret is in |
 | Ctrl+Shift+C | Copy the entire transcript |
 | Ctrl+V | Paste |
 | Ctrl+Shift+F | Find in the transcript; then F3 and Shift+F3 in the transcript |
-| Ctrl+Shift+L | Speak the current line (the cursor line in a full-screen program) |
 | Ctrl+Shift+S | Toggle speaking of new output |
 | Ctrl+Shift+J, K, H | Read the line, word or character at the cursor |
 | Ctrl+Shift+R | Repeat the last announcement |
@@ -82,8 +81,8 @@ shell and to programs.
 - Arrows, Ctrl+arrows, Home, End, Ctrl+Home, Ctrl+End, Page Up and Page Down move the caret;
   your screen reader reads what you move over. Shift extends the selection; Ctrl+A selects all
   and Ctrl+C copies.
-- Ctrl+1 puts the caret at the start of the last command you ran, which is also the top of
-  its output.
+- Ctrl+1 goes to the transcript with the caret where you left it -- the first time, on the
+  last line -- and says nothing of its own: your screen reader reads the line you land on.
 - Alt+Up and Alt+Down step between commands. Each stop lands on the command itself and speaks
   it, plus its exit code if it failed: "git pul, exit code 1". From the middle of a
   command's output, Alt+Up goes to the top of that command first.
@@ -135,14 +134,16 @@ than one copy per frame.
 Clearing the screen (cls, Clear-Host, Ctrl+L) does not clear the transcript: it is a record,
 not a screen. Lines already there keep their text, and what comes next starts new lines.
 Edit > Clear Transcript empties it. So that a long session stays quick to move around in,
-the transcript also empties itself once it passes 100,000 characters, leaving a line that says
-so; File > Settings changes the limit or turns this off.
+once the transcript passes 100,000 characters its oldest lines are trimmed, down to three
+quarters of that, so it is not trimmed again at every line; the newest output, and your place
+in it, stay as they were, and so does everything the output review shows from them. File >
+Settings > General changes the limit or turns this off.
 
 ## Command blocks
 
 The transcript is divided into blocks: a prompt, the command you typed, its output, and how it
 ended. Blocks are what Alt+Up and Alt+Down move between, what Ctrl+Shift+O copies the output
-of, and what Ctrl+1 lands on.
+of.
 
 You do not have to edit your PowerShell profile. AccessTerm starts PowerShell with your profile
 as usual and then loads a small integration script of its own (rewritten at every start in
@@ -159,8 +160,7 @@ everything still works, with one thing to work on.
 
 Claude Code marks the start of each turn and prints your question behind a "you:" label. Each
 becomes a block nested inside the claude command: Alt+Up and Alt+Down move between turns while
-the caret is inside the session, Ctrl+1 lands on the most recent question, and Ctrl+Shift+O
-copies that turn's answer.
+the caret is inside the session, and Ctrl+Shift+O copies that turn's answer.
 
 ## What gets spoken
 
@@ -172,15 +172,23 @@ copies that turn's answer.
   speak only the item that became selected -- the line that gained the marker, such as > or
   ❯ -- not every line the program redrew. File > Settings turns this off.
 - Once you answer a program's question, it is not repeated when it becomes a line with your
-  answer after it, and it leaves the current line.
+  answer after it.
 - A line is only spoken when it says something new: blank lines are skipped, and a line
   redrawn with the same text is not repeated.
+- When a command finishes, the new prompt is spoken, so a command that prints nothing still
+  tells you where it left you: after `cd downloads` you hear "PS C:\Users\you\Downloads>".
+  It is said once, when the shell has finished drawing it, and what you type after it is not.
+  File > Settings > General > Speak the prompt turns this off.
 - Your own command coming back is not spoken: the shell prints what you typed, and you typed
-  it a moment ago. It is in the transcript, and Ctrl+1 still speaks it.
+  it a moment ago. It is in the transcript, and Alt+Up still speaks it.
+- A line that does not end in punctuation is spoken with a period after it, so lines are heard
+  as lines rather than run together: "On branch main. Your branch is up to date." rather than
+  "On branch main Your branch is up to date". The transcript itself is left as printed. File >
+  Settings > General > Add a period turns this off.
 - A command that fails has "exit code 1" (or whichever number) added to what it printed.
 - A program's question that waits on the same line -- "Your name:", "Overwrite? [y/N]" -- is
   spoken when it appears. A yes/no prompt is told what Enter alone does: "Press Enter for no."
-- A bell speaks "Attention" plus the current line. Claude Code's screen reader mode rings it
+- A bell speaks "Attention" plus the last line, which is usually what the program is asking. Claude Code's screen reader mode rings it
   when it wants your input.
 - Moving around the transcript and the command line is read by your screen reader itself, with
   its own settings. AccessTerm speaks only what it does on your behalf: landing on a command,
@@ -217,8 +225,26 @@ Keywords are in File > Settings > Review Keywords. Each has the text to look for
 matched (anywhere in the line, whole word only, wildcard with `*` and `?`, or a regular
 expression), a heading level from 1 to 6, and whether it is on. Matching ignores case. When
 several headings would apply to one line (a keyword in a command, say), the most prominent
-level wins. Restore Defaults brings back the three defaults. File > Settings > Output Review
-can also keep line drawing in, and leave blank lines out.
+level wins. Restore Defaults brings back the three defaults. Expressions are Python's, as in
+Termview, so they can look behind and ahead.
+
+File > Settings > Output Review has Termview's other options too:
+
+- **Remove line drawing and progress bars** (on): box borders, block and braille bars and
+  spinners, and bracketed ASCII bars such as `[=====>    ]` are taken out; a line that was
+  nothing else is left out.
+- **Remove dates and times** (on): the timestamps logs open their lines with -- ISO 8601, the
+  Python, Java and Go logging defaults, syslog and journalctl, Apache and IIS, dmesg, the date
+  column of `ls` and `dir`, and times such as `[22:11:03]` -- so each line is read as its
+  message. What only looks like a time stays: `1:30` alone, version numbers, IP addresses, and
+  dates inside a name such as `build-2026-09-02.log`.
+- **Keep blank lines** (on).
+- **Show line numbers** (off): each line starts with its number on the page.
+- **Keep only the most recent lines** (0, for all): when set, the oldest lines are left out,
+  and the summary says so.
+
+Commands and their turns are never changed by these; blank lines at the very start and end are
+always trimmed.
 
 The page needs the Microsoft Edge WebView2 runtime, which is part of Windows 11 and of current
 Windows 10.
@@ -270,18 +296,18 @@ File > Settings (Ctrl+,) holds every remembered setting, in tabs; Ctrl+Tab and C
 move between them. Nothing changes until OK.
 
 - **General**: the shell for new tabs, vi-style editing, colours, reading only the selected item
-  in a program's menu, and clearing the transcript when it passes a number of characters.
+  in a program's menu, speaking the prompt, adding a period to spoken lines, and trimming the
+  transcript when it passes a number of characters.
 - **Full-Screen Programs**: tracking the cursor, speaking all symbols, the bell, indentation,
   and counting repeated symbols.
 - **Output Review**: the heading level of commands, and of turns inside a command (each can be
-  Off), removing line drawing, and keeping blank lines.
+  Off), removing line drawing and dates, blank lines, line numbers, and how many lines to keep.
 - **Review Keywords**: the keywords that make lines headings. Add, Edit (or Enter on one),
   Remove, Restore defaults, Import and Export. Import opens NVDA's settings folder, where
   Termview keeps termview-keywords.json, and reads that file or any exported one; it then asks
   whether to add the keywords (one you already have takes the imported level) or replace yours
-  with them. A regular expression using what only Python's have (looking behind or ahead, back
-  references) is left out, and you are told which. Export writes Termview's format, so the
-  same file works in Termview too.
+  with them. A regular expression that does not work is left out, and you are told which.
+  Export writes Termview's format, so the same file works in Termview too.
 - **Key Bindings**: every command and its key. Select one and press Change (or Enter): tick
   Ctrl, Alt and Shift and pick the key from a list, so no key has to be pressed and nothing
   your screen reader catches gets in the way. A key that types needs Ctrl or Alt. If the key

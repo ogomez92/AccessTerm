@@ -1,15 +1,14 @@
 //! One terminal: a tab with its own shell, transcript and command blocks. The port of the
 //! Mac's MainViewController, on Windows controls.
 //!
-//! Three parts, top to bottom:
+//! Two parts, top to bottom:
 //!  1. Transcript: a read-only rich edit control. Screen readers drive it with the caret --
 //!     up and down by line, Ctrl+arrows by word, arrows by character, Shift extends the
 //!     selection, Ctrl+A and Ctrl+C work -- with nothing to "interact with" first. The session
 //!     builds the lines; this mirrors them, adding new ones at the end and rewriting in place
-//!     the ones a program redrew, without moving the caret off the text it was on.
-//!  2. Current line: a read-only field with whatever is not part of a line yet (usually the
-//!     prompt, or a program's question).
-//!  3. Command line: a real edit field. Typing, the caret, selection, word movement, undo and
+//!     the ones a program redrew, without moving the caret off the text it was on. Its last
+//!     line is the one the cursor is on: the prompt, or a program's question.
+//!  2. Command line: a real edit field. Typing, the caret, selection, word movement, undo and
 //!     input methods are all the system's own, read by the screen reader as in any field.
 //!     Enter sends the line. While a full-screen program has the screen it is swapped for a
 //!     "Program input" pane that sends every key straight to the program.
@@ -54,7 +53,6 @@ pub enum CursorUnit {
 pub struct Tab {
     pub panel: Panel,
     transcript_ctrl: TextCtrl,
-    live_ctrl: TextCtrl,
     input: TextCtrl,
     pane: Panel,
     input_label: StaticText,
@@ -97,6 +95,8 @@ pub struct Tab {
     reask_armed: bool,
     /// Up or Down went to a program: until then, the next redraw is read as a selection.
     selection_due: Option<Instant>,
+    /// Whether the transcript has had focus yet, so Ctrl+1 knows where the caret was left.
+    transcript_visited: bool,
 }
 
 fn is_blank(s: &str) -> bool {
@@ -168,11 +168,6 @@ impl Tab {
         let transcript_ctrl = TextCtrl::builder(&panel)
             .with_style(TextCtrlStyle::MultiLine | TextCtrlStyle::ReadOnly | TextCtrlStyle::Rich2 | TextCtrlStyle::DontWrap | TextCtrlStyle::NoHideSel)
             .build();
-        let live_label = StaticText::builder(&panel).with_label("C&urrent line").build();
-        let live_ctrl = TextCtrl::builder(&panel)
-            .with_style(TextCtrlStyle::MultiLine | TextCtrlStyle::ReadOnly | TextCtrlStyle::DontWrap)
-            .with_size(Size::new(-1, 60))
-            .build();
         let input_label = StaticText::builder(&panel).with_label("Co&mmand line").build();
         let input = TextCtrl::builder(&panel)
             .with_style(TextCtrlStyle::ProcessEnter | TextCtrlStyle::ProcessTab)
@@ -193,14 +188,11 @@ impl Tab {
             .build();
         if let Some(font) = font {
             transcript_ctrl.set_font(&font);
-            live_ctrl.set_font(&font);
             input.set_font(&font);
         }
 
         sizer.add(&transcript_label, 0, SizerFlag::Left | SizerFlag::Right | SizerFlag::Top, 6);
         sizer.add(&transcript_ctrl, 1, SizerFlag::Expand | SizerFlag::All, 6);
-        sizer.add(&live_label, 0, SizerFlag::Left | SizerFlag::Right, 6);
-        sizer.add(&live_ctrl, 0, SizerFlag::Expand | SizerFlag::All, 6);
         sizer.add(&input_label, 0, SizerFlag::Left | SizerFlag::Right, 6);
         sizer.add(&input, 0, SizerFlag::Expand | SizerFlag::All, 6);
         sizer.add(&pane, 0, SizerFlag::Expand | SizerFlag::All, 6);
@@ -216,7 +208,6 @@ impl Tab {
         let tab = Rc::new(RefCell::new(Tab {
             panel,
             transcript_ctrl,
-            live_ctrl,
             input,
             pane,
             input_label,
@@ -252,6 +243,7 @@ impl Tab {
             answered: None,
             reask_armed: false,
             selection_due: None,
+            transcript_visited: false,
         }));
 
         Self::bind_events(&tab);
@@ -284,7 +276,6 @@ impl Tab {
                     t.append_external(&[message.clone()]);
                     t.session.is_running = false;
                     t.exited = true;
-                    t.live_ctrl.change_value(&message);
                     t.input.enable(false);
                 }
             }
@@ -1237,6 +1228,9 @@ impl Tab {
 
     /// `skip_edits`: the redrawn lines were said another way (as the selected item).
     fn announce_update(&mut self, update: &TerminalUpdate, extra: Vec<String>, already_spoken: &str, skip_edits: bool) {
+        let s = settings::get();
+        self.news.speak_prompt = s.speak_prompt;
+        self.announcer.add_periods = s.add_periods;
         let mut lines = self.news.news(update);
         if skip_edits {
             let redrawn: std::collections::HashSet<&str> = update.edits.iter().map(|e| e.text.as_str()).collect();
@@ -1376,7 +1370,6 @@ impl Tab {
             match previous {
                 None => {
                     self.set_passthrough(true);
-                    self.live_ctrl.change_value("Full-screen program running. The transcript shows its screen.");
                     if key_window {
                         self.announcer.announce_now("Full-screen program started", Priority::High);
                     }
@@ -1472,19 +1465,35 @@ impl Tab {
         };
         self.announce_update(&update, extra, &already, selected.is_some());
 
-        // An answered question left showing because nothing has been printed under it yet
-        // is not the current line any more.
+        // What the bell reads after "Attention": the last line, unless it is a question
+        // already answered and nothing has been printed under it yet.
         let live = trim_ws(&update.live_text);
         let still_asking = !update.live_text_is_fallback && self.reask_armed;
-        let shown = if !live.is_empty() && self.is_answered(live) && !still_asking { String::new() } else { update.live_text.clone() };
-        if shown != self.live_text {
-            self.live_text = shown;
-            self.live_ctrl.change_value(&self.live_text.replace('\n', "\r\n"));
-        }
+        self.live_text = if !live.is_empty() && self.is_answered(live) && !still_asking { String::new() } else { update.live_text.clone() };
 
         let s = settings::get();
         if s.auto_clear && self.session.transcript.length > s.auto_clear_limit.max(1000) {
-            self.clear_transcript(&format!("[Transcript cleared: it passed {} characters]", s.auto_clear_limit));
+            self.trim_transcript(s.auto_clear_limit.max(1000));
+        }
+    }
+
+    /// Takes the oldest lines out so the transcript is back under `limit` characters, with
+    /// room to grow: down to three quarters of it, so it is not trimmed again at every line.
+    /// The newest lines, where the caret usually is, stay as they were.
+    fn trim_transcript(&mut self, limit: usize) {
+        let transcript = &self.session.transcript;
+        let target = limit / 4 * 3;
+        let cut_at = transcript.length.saturating_sub(target);
+        let first = transcript.offsets.partition_point(|&offset| offset < cut_at).min(transcript.count().saturating_sub(1));
+        let follow = self.should_follow_output();
+        let removed = self.session.trim_front(first);
+        if removed == 0 {
+            return;
+        }
+        self.news.forget_before(first);
+        self.last_command_offset = self.last_command_offset.and_then(|o| o.checked_sub(removed));
+        if self.screen_lines.is_none() {
+            self.rich.replace(0, removed, "", &[], follow);
         }
     }
 
@@ -1589,7 +1598,6 @@ impl Tab {
             self.rich.set_all(&text, length);
         }
         self.append_external(&[message.clone()]);
-        self.live_ctrl.change_value(&message);
         self.input.enable(false);
         if self.is_key_window() {
             self.announcer.announce_now(&format!("{message}. Ctrl+Shift+W closes this tab."), Priority::High);
@@ -1601,16 +1609,15 @@ impl Tab {
 
     // -- Menu actions ---------------------------------------------------------------------
 
+    /// Ctrl+1: the transcript, with the caret where it was left, and nothing said but what the
+    /// screen reader says on arriving. The first time, the caret starts on the last line.
+    /// Commands are Alt+Up and Alt+Down; the end is Ctrl+Shift+E.
     pub fn focus_transcript(&mut self) {
-        if self.screen_lines.is_none() && self.session.has_command_markers() {
-            if let Some(block) = self.navigable_blocks().pop() {
-                let target = block.turns.last().cloned().unwrap_or(block);
-                self.land_on(&target);
-                return;
-            }
+        if !self.transcript_visited {
+            self.transcript_visited = true;
+            self.move_caret(self.last_line_start());
         }
-        let offset = self.last_command_offset.unwrap_or_else(|| self.last_line_start());
-        self.land_caret(offset, None);
+        self.transcript_ctrl.set_focus();
     }
 
     pub fn focus_command_line(&mut self) {
@@ -1621,22 +1628,9 @@ impl Tab {
         }
     }
 
-    pub fn focus_current_line(&mut self) {
-        self.live_ctrl.set_focus();
-    }
-
     pub fn go_to_end(&mut self) {
         let offset = self.last_line_start();
         self.land_caret(offset, None);
-    }
-
-    pub fn read_current_line(&mut self) {
-        if self.last_frame.is_some() {
-            self.read_cursor(CursorUnit::Line);
-            return;
-        }
-        let text = if self.live_text.is_empty() { "Current line is empty".to_string() } else { self.live_text.clone() };
-        self.announcer.announce_now(&text, Priority::High);
     }
 
     /// Says the line, word or character at the cursor again: the program's cursor while one

@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 
-use regex::{Regex, RegexBuilder};
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 pub const MIN_LEVEL: u8 = 1;
@@ -64,14 +64,16 @@ impl Keyword {
         Keyword { pattern: pattern.to_string(), match_type, level: level.clamp(MIN_LEVEL, MAX_LEVEL), enabled: true }
     }
 
-    pub fn compile(&self) -> Result<Regex, regex::Error> {
+    /// The keyword as an expression. Expressions are those of Python (looking behind and
+    /// ahead, back references), as in Termview, so its keywords work here unchanged.
+    pub fn compile(&self) -> Result<fancy_regex::Regex, fancy_regex::Error> {
         let source = match self.match_type {
             MatchType::Regex => self.pattern.clone(),
             MatchType::Wildcard => wildcard_source(&self.pattern),
             MatchType::WholeWord => format!(r"\b{}\b", regex::escape(&self.pattern)),
             MatchType::Anywhere => regex::escape(&self.pattern),
         };
-        RegexBuilder::new(&source).case_insensitive(true).size_limit(1 << 20).build()
+        fancy_regex::RegexBuilder::new(&format!("(?i){source}")).backtrack_limit(100_000).build()
     }
 
     /// How the keyword reads in a list: "error, anywhere in the line, heading 2".
@@ -158,8 +160,6 @@ pub fn parse_keywords(json: &str) -> Result<Imported, String> {
         let keyword = Keyword { pattern, match_type, level, enabled };
         match keyword.compile() {
             Ok(_) => imported.keywords.push(keyword),
-            // Termview's expressions are Python's; the few Python features Rust lacks
-            // (looking behind or ahead, back references) cannot be used here.
             Err(e) => imported.skipped.push(format!("{}: {}", keyword.pattern, e.to_string().lines().last().unwrap_or("does not work"))),
         }
     }
@@ -207,7 +207,7 @@ pub fn merge_keywords(list: &mut Vec<Keyword>, imported: &[Keyword]) -> (usize, 
 
 /// The keywords, compiled. A pattern that does not compile is left out.
 pub struct Matcher {
-    rules: Vec<(Regex, u8)>,
+    rules: Vec<(fancy_regex::Regex, u8)>,
 }
 
 impl Matcher {
@@ -222,7 +222,8 @@ impl Matcher {
 
     /// The most prominent level of the keywords the line matches.
     pub fn level(&self, line: &str) -> Option<u8> {
-        self.rules.iter().filter(|(r, _)| r.is_match(line)).map(|(_, level)| *level).min()
+        // An expression that gives up (too much backtracking) does not match.
+        self.rules.iter().filter(|(r, _)| r.is_match(line).unwrap_or(false)).map(|(_, level)| *level).min()
     }
 }
 
@@ -389,16 +390,64 @@ pub struct Rendered {
 
 pub struct Options {
     pub strip_drawing: bool,
+    pub strip_timestamps: bool,
     pub keep_blank_lines: bool,
+    pub show_line_numbers: bool,
+    /// Keep only this many lines, the most recent; 0 for all.
+    pub max_lines: usize,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options { strip_drawing: true, strip_timestamps: true, keep_blank_lines: true, show_line_numbers: false, max_lines: 0 }
+    }
+}
+
+/// The lines as the page shows them, after Termview's order: drawing and timestamps out (a
+/// line that was nothing else goes), blank lines at either end trimmed, blank lines dropped if
+/// not wanted, and the oldest dropped past the limit. Each with its command heading level.
+fn clean(snapshot: &Snapshot, options: &Options) -> (Vec<(String, Option<u8>)>, bool) {
+    let mut lines: Vec<(String, Option<u8>)> = Vec::with_capacity(snapshot.lines.len());
+    for (index, raw) in snapshot.lines.iter().enumerate() {
+        let command = snapshot.commands.get(&index).copied();
+        let mut line = raw.trim_end().to_string();
+        if command.is_none() {
+            if options.strip_drawing {
+                line = strip_drawing(&line);
+            }
+            if options.strip_timestamps {
+                line = crate::timestamps::strip(&line);
+            }
+            if line.trim().is_empty() && !raw.trim().is_empty() {
+                continue;
+            }
+        }
+        lines.push((line, command));
+    }
+    while lines.first().is_some_and(|(l, _)| l.trim().is_empty()) {
+        lines.remove(0);
+    }
+    while lines.last().is_some_and(|(l, _)| l.trim().is_empty()) {
+        lines.pop();
+    }
+    if !options.keep_blank_lines {
+        lines.retain(|(l, _)| !l.trim().is_empty());
+    }
+    let truncated = options.max_lines > 0 && lines.len() > options.max_lines;
+    if truncated {
+        lines.drain(..lines.len() - options.max_lines);
+    }
+    (lines, truncated)
 }
 
 pub fn render(snapshot: &Snapshot, keywords: &[Keyword], options: &Options, taken_at: &str) -> Rendered {
     let matcher = Matcher::new(keywords);
+    let (lines, truncated) = clean(snapshot, options);
+    let width = lines.len().to_string().len();
     let mut body = String::new();
     let mut text = String::new();
     let mut pending: Vec<String> = Vec::new();
     let mut headings = 0;
-    let mut lines = 0;
 
     fn flush(body: &mut String, pending: &mut Vec<String>) {
         if pending.is_empty() {
@@ -412,43 +461,39 @@ pub fn render(snapshot: &Snapshot, keywords: &[Keyword], options: &Options, take
         pending.clear();
     }
 
-    for (index, raw) in snapshot.lines.iter().enumerate() {
-        let command = snapshot.commands.get(&index).copied();
-        let line = if options.strip_drawing && command.is_none() { strip_drawing(raw) } else { raw.clone() };
-        let blank = line.trim().is_empty();
-        if blank && (!raw.trim().is_empty() || !options.keep_blank_lines) {
-            // Nothing but drawing, or a blank line not wanted.
-            continue;
-        }
-        lines += 1;
-        text.push_str(&line);
+    for (number, (line, command)) in lines.iter().enumerate() {
+        let shown = if options.show_line_numbers { format!("{:>width$}  {line}", number + 1) } else { line.clone() };
+        text.push_str(&shown);
         text.push('\n');
-        let level = match (command, matcher.level(&line)) {
+        let level = match (*command, matcher.level(line)) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
         match level {
-            Some(level) if !blank => {
+            Some(level) if !line.trim().is_empty() => {
                 flush(&mut body, &mut pending);
                 headings += 1;
-                body.push_str(&format!("<h{level}>{}</h{level}>\n", linkify(line.trim())));
+                body.push_str(&format!("<h{level}>{}</h{level}>\n", linkify(shown.trim())));
             }
-            _ => pending.push(linkify(&line)),
+            _ => pending.push(linkify(&shown)),
         }
     }
     flush(&mut body, &mut pending);
 
     let mut summary = vec![
         format!("Output of {}, as of {taken_at}.", snapshot.source),
-        format!("{lines} lines, {headings} headings."),
+        format!("{} lines, {headings} headings.", lines.len()),
     ];
+    if truncated {
+        summary.push("The oldest lines were left out: the review is set to keep fewer lines.".into());
+    }
     if headings == 0 {
         summary.push("No line is a command or matched a keyword. Keywords are in File > Settings.".into());
     }
     let summary: String = summary.iter().map(|p| format!("<p>{}</p>\n", escape(p))).collect();
     let title = escape(&format!("Output review: {}", snapshot.source));
     let html = PAGE.replace("{title}", &title).replace("{summary}", &summary).replace("{body}", &body);
-    Rendered { html, text, headings, lines }
+    Rendered { html, text, headings, lines: lines.len() }
 }
 
 /// The page. The buttons come first, so browse mode reaches them straight away instead of at
@@ -502,7 +547,10 @@ mod tests {
             Keyword::new("fatal", MatchType::WholeWord, 1),
             Keyword::new("test*failed", MatchType::Wildcard, 3),
             Keyword::new(r"^\s*\d+ passed", MatchType::Regex, 4),
+            Keyword::new(r"(?<=tool: )bash", MatchType::Regex, 5),
         ]);
+        assert_eq!(m.level("tool: bash"), Some(5));
+        assert_eq!(m.level("bash"), None);
         assert_eq!(m.level("ERROR: nope"), Some(2));
         assert_eq!(m.level("terrorist"), Some(2));
         assert_eq!(m.level("fatal error"), Some(1));
@@ -517,7 +565,7 @@ mod tests {
         let json = "\u{feff}[\n\t{\"pattern\": \"error\", \"matchType\": 0, \"level\": 2, \"enabled\": true},\n\
             \t{\"pattern\": \"warning\", \"matchType\": 0, \"level\": 2, \"enabled\": true},\n\
             \t{\"pattern\": \"claude:\", \"matchType\": 0, \"level\": 1, \"enabled\": true},\n\
-            \t{\"pattern\": \"(?<=x)y\", \"matchType\": 3, \"level\": 3},\n\
+            \t{\"pattern\": \"(unclosed\", \"matchType\": 3, \"level\": 3},\n\
             \t{\"pattern\": \"t*d\", \"matchType\": 2, \"level\": 9, \"enabled\": false}\n]";
         let imported = parse_keywords(json).unwrap();
         assert_eq!(imported.keywords.len(), 4);
@@ -565,12 +613,12 @@ mod tests {
             lines: vec!["PS> cargo build".into(), "compiling".into(), "error: oops <x>".into(), "\u{2500}\u{2500}\u{2500}".into(), "".into()],
             commands: HashMap::from([(0, 1)]),
         };
-        let r = render(&snapshot, &default_keywords(), &Options { strip_drawing: true, keep_blank_lines: true }, "noon");
+        let r = render(&snapshot, &default_keywords(), &Options::default(), "noon");
         assert!(r.html.contains("<h1>PS&gt; cargo build</h1>"));
         assert!(r.html.contains("<h2>error: oops &lt;x&gt;</h2>"));
         assert!(r.html.contains("<pre>\n\ncompiling</pre>"));
         assert_eq!(r.headings, 2);
-        assert_eq!(r.lines, 4);
+        assert_eq!(r.lines, 3); // the blank line at the end is trimmed, as Termview does
         assert!(!r.text.contains('\u{2500}'));
     }
 }

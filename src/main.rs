@@ -17,6 +17,7 @@ mod settings_dialog;
 mod shell;
 mod speech;
 mod tab;
+mod timestamps;
 mod tone;
 mod transcript;
 mod vi;

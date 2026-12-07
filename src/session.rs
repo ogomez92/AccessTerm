@@ -66,6 +66,12 @@ pub struct TerminalUpdate {
     /// The live text is not below the cursor but the last line of the frame just painted,
     /// which is already a transcript line: the cursor sits on an empty row under it.
     pub live_text_is_fallback: bool,
+    /// The transcript line the cursor is on, which is still being written.
+    pub cursor_line: Option<usize>,
+    /// The line of a prompt the shell has finished drawing (it marked where the command goes)
+    /// and no command has run from yet. Without command markers, the cursor's line when it
+    /// first appears.
+    pub prompt_line: Option<usize>,
 }
 
 /// One command, its output and how it ended, as marked by OSC 133, in transcript lines.
@@ -545,6 +551,79 @@ impl Session {
         self.frame_start = restart;
     }
 
+    /// Drops the oldest lines, keeping the transcript from line `first` on, and returns how
+    /// much text went (UTF-16 units, line breaks included). Every line number left moves down
+    /// by `first`. A finished command whose lines all went is forgotten; one that straddles
+    /// the cut keeps its place at the top; the one that is running is always kept.
+    pub fn trim_front(&mut self, first: usize) -> usize {
+        let first = first.min(self.transcript.count());
+        if first == 0 {
+            return 0;
+        }
+        let removed = self.transcript.offsets.get(first).copied().unwrap_or(self.transcript.length);
+        self.transcript.lines.drain(..first);
+        self.transcript.offsets.drain(..first);
+        for offset in &mut self.transcript.offsets {
+            *offset -= removed;
+        }
+        self.transcript.length -= removed;
+        self.line_rows.drain(..first.min(self.line_rows.len()));
+        self.row_to_line.retain(|_, line| *line >= first);
+        for line in self.row_to_line.values_mut() {
+            *line -= first;
+        }
+        self.user_echo_lines = self.user_echo_lines.iter().filter(|&&l| l >= first).map(|l| l - first).collect();
+
+        let last = self.raw_blocks.len().saturating_sub(1);
+        let keep: Vec<bool> = self
+            .raw_blocks
+            .iter()
+            .enumerate()
+            .map(|(i, b)| i == last || !(b.is_finished && b.output_end.is_some_and(|end| end <= first)))
+            .collect();
+        let mut remap = vec![None; keep.len()];
+        let mut next = 0;
+        for (i, kept) in keep.iter().enumerate() {
+            if *kept {
+                remap[i] = Some(next);
+                next += 1;
+            }
+        }
+        let mut index = 0;
+        self.raw_blocks.retain(|_| {
+            index += 1;
+            keep[index - 1]
+        });
+        let shift = |line: &mut Option<usize>| {
+            if let Some(l) = line {
+                *l = l.saturating_sub(first);
+            }
+        };
+        for block in &mut self.raw_blocks {
+            shift(&mut block.prompt_line);
+            shift(&mut block.command_line);
+            shift(&mut block.output_start);
+            shift(&mut block.output_end);
+        }
+        self.raw_turns = std::mem::take(&mut self.raw_turns)
+            .into_iter()
+            .filter_map(|mut turn| {
+                if turn.output_end.is_some_and(|end| end <= first) {
+                    return None;
+                }
+                turn.block = remap.get(turn.block).copied().flatten()?;
+                turn.command_line = turn.command_line.saturating_sub(first);
+                shift(&mut turn.output_end);
+                Some(turn)
+            })
+            .collect();
+        self.just_finished = std::mem::take(&mut self.just_finished).into_iter().filter_map(|b| remap.get(b).copied().flatten()).collect();
+        for waiting in self.pending_anchors.values_mut() {
+            *waiting = std::mem::take(waiting).into_iter().filter_map(|(b, a)| Some((remap.get(b).copied().flatten()?, a))).collect();
+        }
+        removed
+    }
+
     /// Lines the app puts in the transcript itself: the ready message, the exit message.
     pub fn append_external(&mut self, lines: &[String]) {
         for line in lines {
@@ -802,6 +881,24 @@ impl Session {
         while read_end > read_from && self.is_wrapped(read_end) {
             read_end -= 1;
         }
+        // The line the cursor is on -- the prompt, a question, a line still being printed -- is
+        // in the transcript too, as its last line, rewritten in place as it changes (the command
+        // typed after the prompt, say). So the transcript ends with what the screen ends with,
+        // and arrowing to the end reaches the prompt.
+        let mut cursor_group: Option<usize> = None;
+        if !before_wipe {
+            let mut start = abs_cursor;
+            while start > screen_top && self.is_wrapped(start) {
+                start -= 1;
+            }
+            let text: String = (start..=abs_cursor).map(|r| self.row_text(r)).collect();
+            if start >= self.mapped_from && !trim_ws(&text).is_empty() {
+                cursor_group = Some(start);
+                if read_from <= start {
+                    read_end = abs_cursor + 1;
+                }
+            }
+        }
 
         let mut new_lines = Vec::new();
         let mut edits = Vec::new();
@@ -857,16 +954,23 @@ impl Session {
         if read_end > read_from {
             self.frame_start = read_from;
         }
-        if read_end > self.extent_row {
-            self.extent_row = read_end;
+        // The cursor's line is not settled until the cursor leaves it: reading starts there
+        // again next time, even if the screen has scrolled it out of view meanwhile.
+        let settled = match cursor_group {
+            Some(start) if read_end == abs_cursor + 1 => start,
+            _ => read_end,
+        };
+        if settled > self.extent_row {
+            self.extent_row = settled;
         }
         self.pending_anchors.retain(|&row, _| row >= trimmed);
 
         // Live region: from the start of the cursor's line group to the bottom of the screen.
         let mut live: Vec<String> = Vec::new();
         let screen_end = screen_top + self.rows;
-        if read_end < screen_end {
-            for row in read_end..screen_end {
+        let live_start = cursor_group.unwrap_or(read_end);
+        if live_start < screen_end {
+            for row in live_start..screen_end {
                 if self.terminal.scroll_invariant_line(row).is_none() {
                     break;
                 }
@@ -922,7 +1026,18 @@ impl Session {
             user_echo_lines,
             live_text_is_user_echo: live_is_echo,
             live_text_is_fallback: live_is_fallback,
+            cursor_line: cursor_group.and_then(|row| self.row_to_line.get(&row).copied()),
+            prompt_line: self.prompt_line(cursor_group, first_new_line),
         }));
+    }
+
+    fn prompt_line(&self, cursor_group: Option<usize>, first_new_line: usize) -> Option<usize> {
+        let cursor_line = cursor_group.and_then(|row| self.row_to_line.get(&row).copied());
+        if !self.has_command_markers() {
+            return cursor_line.filter(|&line| line >= first_new_line);
+        }
+        let block = self.raw_blocks.last().filter(|b| !b.did_run && !b.is_finished)?;
+        block.command_line.filter(|&line| Some(line) == cursor_line)
     }
 
     /// Full-screen programs: hand the whole screen to the UI, build no lines.
@@ -1128,6 +1243,83 @@ mod tests {
         assert_eq!(lines(&s), vec!["three", "two"]);
     }
 
+    /// The prompt is the transcript's last line as soon as it is drawn, and the command typed
+    /// after it rewrites that line rather than adding another. Neither is spoken; the output is.
+    #[test]
+    fn the_prompt_is_the_last_line() {
+        let mut s = Session::new(40, 10);
+        let mut news = crate::announcer::LineNews::default();
+        let mut spoken = Vec::new();
+        let mut step = |s: &mut Session, bytes: &[u8]| {
+            feed(s, bytes);
+            for event in std::mem::take(&mut s.events) {
+                if let SessionEvent::Update(update) = event {
+                    spoken.extend(news.news(&update));
+                }
+            }
+        };
+        step(&mut s, b"\x1b]133;A\x07PS> \x1b]133;B\x07");
+        assert_eq!(lines(&s), vec!["PS> "]);
+        step(&mut s, b"ls");
+        assert_eq!(lines(&s), vec!["PS> ls"]);
+        step(&mut s, b"\r\n\x1b]133;C\x07file1\r\nfile2\r\n\x1b]133;D;0\x07\x1b]133;A\x07PS> \x1b]133;B\x07");
+        assert_eq!(lines(&s), vec!["PS> ls", "file1", "file2", "PS> "]);
+        let blocks: Vec<_> = s.command_blocks().into_iter().filter(|b| !b.command.is_empty()).collect();
+        assert_eq!(blocks[0].command, "ls");
+        assert_eq!(blocks[0].command_line(), 0);
+        assert_eq!(blocks[0].output_lines, 1..3);
+        // A command with no output, like cd, still says where it left you: the new prompt.
+        step(&mut s, b"cd dl");
+        step(&mut s, b"\r\n\x1b]133;C\x07\x1b]133;D;0\x07\x1b]133;A\x07PS dl> \x1b]133;B\x07");
+        assert_eq!(lines(&s), vec!["PS> ls", "file1", "file2", "PS> cd dl", "PS dl> "]);
+        // Each prompt once, when drawn; never the typing after it.
+        assert_eq!(spoken, vec!["PS> ", "file1", "file2", "PS> ", "PS dl> "]);
+
+        // A prompt drawn in two pieces is said once it is finished, whole.
+        let mut s = Session::new(40, 10);
+        let mut news = crate::announcer::LineNews::default();
+        feed(&mut s, b"\x1b]133;A\x07PS C:\\Users");
+        let mut spoken: Vec<String> = Vec::new();
+        for event in std::mem::take(&mut s.events) {
+            if let SessionEvent::Update(update) = event {
+                spoken.extend(news.news(&update));
+            }
+        }
+        assert!(spoken.is_empty(), "half a prompt was said: {spoken:?}");
+        feed(&mut s, b"\\Usuario> \x1b]133;B\x07");
+        for event in std::mem::take(&mut s.events) {
+            if let SessionEvent::Update(update) = event {
+                spoken.extend(news.news(&update));
+            }
+        }
+        assert_eq!(spoken, vec!["PS C:\\Users\\Usuario> "]);
+    }
+
+    /// Trimming takes the oldest lines out and leaves the rest -- command blocks, the line
+    /// the cursor is on, and what comes next -- exactly as it was, numbered from 0.
+    #[test]
+    fn trimming_keeps_the_newest_lines() {
+        let mut s = Session::new(40, 20);
+        feed(&mut s, b"\x1b]133;A\x07PS> \x1b]133;B\x07one\r\n\x1b]133;C\x07a\r\nb\r\n\x1b]133;D;0\x07");
+        feed(&mut s, b"\x1b]133;A\x07PS> \x1b]133;B\x07two\r\n\x1b]133;C\x07c\r\n\x1b]133;D;1\x07\x1b]133;A\x07PS> \x1b]133;B\x07");
+        assert_eq!(lines(&s), vec!["PS> one", "a", "b", "PS> two", "c", "PS> "]);
+
+        let removed = s.trim_front(3);
+        assert_eq!(removed, "PS> one\na\nb\n".len());
+        assert_eq!(lines(&s), vec!["PS> two", "c", "PS> "]);
+        assert_eq!(s.transcript.offsets, vec![0, 8, 10]);
+        assert_eq!(s.transcript.length, 15);
+        let ran: Vec<_> = s.command_blocks().into_iter().filter(|b| !b.command.is_empty()).collect();
+        assert_eq!(ran.len(), 1);
+        assert_eq!((ran[0].command.as_str(), ran[0].command_line(), ran[0].output_lines.clone(), ran[0].exit_code), ("two", 0, 1..2, Some(1)));
+
+        // What comes after lands where it should.
+        feed(&mut s, b"three\r\n\x1b]133;C\x07d\r\n\x1b]133;D;0\x07\x1b]133;A\x07PS> \x1b]133;B\x07");
+        assert_eq!(lines(&s), vec!["PS> two", "c", "PS> three", "d", "PS> "]);
+        let ran: Vec<_> = s.command_blocks().into_iter().filter(|b| !b.command.is_empty()).collect();
+        assert_eq!((ran[1].command.as_str(), ran[1].command_line(), ran[1].output_lines.clone()), ("three", 2, 3..4));
+    }
+
     #[test]
     fn wrapped_rows_join() {
         let mut s = Session::new(10, 5);
@@ -1201,8 +1393,9 @@ mod conpty_tests {
         bytes.extend_from_slice(&clear);
         bytes.extend_from_slice(b"\x1b[HPS> ");
         feed(&mut s, &bytes);
-        assert_eq!(s.transcript.lines, vec!["PS> echo hi", "hi", "PS> cls"]);
+        assert_eq!(s.transcript.lines, vec!["PS> echo hi", "hi", "PS> cls", "PS> "]);
     }
+
     /// Clearing empties the transcript; what comes after it is read as new lines, and the
     /// rows that were on the screen are not read again.
     #[test]
@@ -1214,13 +1407,13 @@ mod conpty_tests {
             s.publish_update(false);
         };
         feed(&mut s, b"one\r\ntwo\r\nPS> ");
-        assert_eq!(s.transcript.lines, vec!["one", "two"]);
+        assert_eq!(s.transcript.lines, vec!["one", "two", "PS> "]);
         s.clear_transcript();
         assert!(s.transcript.lines.is_empty());
         assert_eq!(s.transcript.length, 0);
         feed(&mut s, b"three\r\nfour\r\nPS> ");
-        assert_eq!(s.transcript.lines, vec!["PS> three", "four"]);
+        assert_eq!(s.transcript.lines, vec!["PS> three", "four", "PS> "]);
         let offsets = s.transcript.offsets.clone();
-        assert_eq!(offsets, vec![0, 10]);
+        assert_eq!(offsets, vec![0, 10, 15]);
     }
 }

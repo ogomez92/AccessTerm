@@ -10,12 +10,24 @@ use crate::speech;
 
 /// Picks the lines worth speaking: not blank, not the echo of what the user just typed, and
 /// not what was last announced for that same line.
-#[derive(Default)]
 pub struct LineNews {
     announced: HashMap<usize, String>,
+    /// Say the prompt when the shell shows a new one: where a command left you.
+    pub speak_prompt: bool,
+}
+
+impl Default for LineNews {
+    fn default() -> Self {
+        LineNews { announced: HashMap::new(), speak_prompt: true }
+    }
 }
 
 impl LineNews {
+    /// The oldest lines were trimmed: line `first` is line 0 now.
+    pub fn forget_before(&mut self, first: usize) {
+        self.announced = std::mem::take(&mut self.announced).into_iter().filter(|(l, _)| *l >= first).map(|(l, t)| (l - first, t)).collect();
+    }
+
     pub fn news(&mut self, update: &TerminalUpdate) -> Vec<String> {
         let mut by_line: std::collections::BTreeMap<usize, &str> = std::collections::BTreeMap::new();
         for edit in &update.edits {
@@ -26,6 +38,20 @@ impl LineNews {
         }
         let mut spoken = Vec::new();
         for (line, text) in by_line {
+            // The line the cursor is on at the shell is the prompt. A new prompt is said once,
+            // when the shell has finished drawing it (cd tells you where you are now). What is
+            // typed after it is not: the command is said when it runs.
+            if update.cursor_line == Some(line) && !update.program_is_running {
+                if self.speak_prompt
+                    && update.prompt_line == Some(line)
+                    && !self.announced.contains_key(&line)
+                    && !trim_ws(text).is_empty()
+                {
+                    self.announced.insert(line, text.to_string());
+                    spoken.push(text.to_string());
+                }
+                continue;
+            }
             if trim_ws(text).is_empty() || update.user_echo_lines.contains(&line) || self.announced.get(&line).map(String::as_str) == Some(text) {
                 continue;
             }
@@ -67,6 +93,8 @@ pub struct Announcer {
     pub last_spoken: String,
     /// When each recent line was sent, for telling a trickle from a flood.
     recent: std::collections::VecDeque<Instant>,
+    /// End lines without punctuation of their own with a period (see `with_period`).
+    pub add_periods: bool,
 }
 
 impl Default for Announcer {
@@ -78,6 +106,7 @@ impl Default for Announcer {
             flush_at: None,
             last_spoken: String::new(),
             recent: std::collections::VecDeque::new(),
+            add_periods: true,
         }
     }
 }
@@ -87,7 +116,12 @@ impl Announcer {
         if !self.enabled {
             return;
         }
-        let useful: Vec<String> = lines.iter().map(|l| trim_ws(l).to_string()).filter(|l| !l.is_empty()).collect();
+        let useful: Vec<String> = lines
+            .iter()
+            .map(|l| trim_ws(l))
+            .filter(|l| !l.is_empty())
+            .map(|l| if self.add_periods { with_period(l) } else { l.to_string() })
+            .collect();
         if useful.is_empty() {
             return;
         }
@@ -159,6 +193,18 @@ impl Announcer {
     }
 }
 
+/// A line as spoken: with a period at the end when it has no punctuation of its own there.
+/// Speech runs lines together otherwise ("On branch main Your branch is up to date"); with
+/// it, each is heard as a line, with the pause a full stop gives.
+pub fn with_period(line: &str) -> String {
+    let line = line.trim_end();
+    match line.chars().last() {
+        None => String::new(),
+        Some(c) if ".!?:;,\u{2026}\u{3002}\u{ff01}\u{ff1f}".contains(c) => line.to_string(),
+        Some(_) => format!("{line}."),
+    }
+}
+
 /// The hint spoken after a yes/no prompt, so that what pressing Enter alone does is heard
 /// rather than inferred from which letter a program happened to capitalise. Only the
 /// announcement gets the hint: the transcript stays verbatim.
@@ -218,6 +264,17 @@ fn hint_for_choices(choices: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lines_get_a_period_unless_they_have_punctuation() {
+        assert_eq!(with_period("Claude Code v2.1.337"), "Claude Code v2.1.337.");
+        assert_eq!(with_period("auto mode on (shift+tab to cycle)"), "auto mode on (shift+tab to cycle).");
+        assert_eq!(with_period("$"), "$.");
+        assert_eq!(with_period("On branch main"), "On branch main.");
+        assert_eq!(with_period("Your name:"), "Your name:");
+        assert_eq!(with_period("Done."), "Done.");
+        assert_eq!(with_period("Really?  "), "Really?");
+    }
 
     #[test]
     fn prompt_defaults() {
