@@ -139,6 +139,33 @@ impl Row {
 pub enum VtEvent {
     Bell,
     Title(String),
+    /// The folder the shell is in, as it reported it.
+    Directory(String),
+}
+
+/// The path of an OSC 7 file:// URL, percent-decoded, as Windows writes it: file://host/C:/x
+/// is C:\x. Anything that is not a file URL with a Windows path is None.
+fn file_url_path(url: &str) -> Option<String> {
+    let rest = url.trim().strip_prefix("file://")?;
+    let path = &rest[rest.find('/')?..];
+    let mut bytes = Vec::with_capacity(path.len());
+    let raw = path.as_bytes();
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'%' && i + 2 < raw.len() {
+            if let Some(byte) = std::str::from_utf8(&raw[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                bytes.push(byte);
+                i += 3;
+                continue;
+            }
+        }
+        bytes.push(raw[i]);
+        i += 1;
+    }
+    let decoded = String::from_utf8(bytes).ok()?;
+    // "/C:/Users/x": a drive. A Linux path (WSL's) names nothing Windows can start in.
+    let windows = decoded.strip_prefix('/').filter(|p| p.as_bytes().get(1) == Some(&b':'))?;
+    Some(windows.replace('/', "\\"))
 }
 
 /// An OSC the session handles itself, delivered with parsing stopped right after it.
@@ -1225,6 +1252,20 @@ impl Perform for Grid {
                 let title = params[1..].join(&b';');
                 self.events.push(VtEvent::Title(String::from_utf8_lossy(&title).into_owned()));
             }
+            // The shell's folder: ConEmu's and Windows Terminal's OSC 9;9;<path>, and OSC 7's
+            // file://host/path. Other OSC 9s are notifications, not folders.
+            9 if params.get(1) == Some(&&b"9"[..]) => {
+                let path = String::from_utf8_lossy(&params[2..].join(&b';')).into_owned();
+                let path = path.trim().trim_matches('"').to_string();
+                if !path.is_empty() {
+                    self.events.push(VtEvent::Directory(path));
+                }
+            }
+            7 => {
+                if let Some(path) = file_url_path(&String::from_utf8_lossy(&params[1..].join(&b';'))) {
+                    self.events.push(VtEvent::Directory(path));
+                }
+            }
             _ => {}
         }
     }
@@ -1280,6 +1321,28 @@ mod tests {
         assert_eq!(hooked.len(), 1);
         assert_eq!(hooked[0].payload, b"D;1");
         assert_eq!(t.screen_line(0).unwrap().text(true, None, 20), "abcd");
+    }
+
+    #[test]
+    fn shells_report_their_folder() {
+        let folders = |bytes: &[u8]| {
+            let mut t = Terminal::new(20, 3, 100, &[]);
+            feed_all(&mut t, bytes);
+            t.take_events()
+                .into_iter()
+                .filter_map(|e| if let VtEvent::Directory(d) = e { Some(d) } else { None })
+                .collect::<Vec<_>>()
+        };
+        // PowerShell's prompt, with BEL; cmd's PROMPT, with ST; a semicolon in the path.
+        assert_eq!(folders(b"\x1b]9;9;C:\\Users\\me\x07PS> "), [r"C:\Users\me"]);
+        assert_eq!(folders(b"\x1b]9;9;C:\\a;b\x1b\\C:\\a;b>"), [r"C:\a;b"]);
+        assert_eq!(folders(b"\x1b]9;9;\"C:\\quoted\"\x07"), [r"C:\quoted"]);
+        // OSC 7, percent-encoded; a Linux path names nothing to start in.
+        assert_eq!(folders(b"\x1b]7;file://host/C:/My%20Files/x\x07"), [r"C:\My Files\x"]);
+        assert!(folders(b"\x1b]7;file://host/home/me\x07").is_empty());
+        // Other OSC 9s are notifications.
+        assert!(folders(b"\x1b]9;Build done\x07").is_empty());
+        assert!(folders(b"\x1b]9;4;1;50\x07").is_empty());
     }
 
     #[test]

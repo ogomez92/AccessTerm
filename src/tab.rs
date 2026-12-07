@@ -95,10 +95,10 @@ pub struct Tab {
     reask_armed: bool,
     /// Up or Down went to a program: until then, the next redraw is read as a selection.
     selection_due: Option<Instant>,
-    /// Whether the transcript has had focus yet, so Ctrl+1 knows where the caret was left.
-    transcript_visited: bool,
     /// A command from the command line, run once the shell is ready, and when it was asked.
     pending_command: Option<(String, Instant)>,
+    /// The folder the shell was started in.
+    start_dir: std::path::PathBuf,
 }
 
 fn is_blank(s: &str) -> bool {
@@ -249,8 +249,8 @@ impl Tab {
             answered: None,
             reask_armed: false,
             selection_due: None,
-            transcript_visited: false,
             pending_command: launch.command.clone().filter(|c| !c.trim().is_empty()).map(|c| (c, Instant::now())),
+            start_dir: start_dir.clone(),
         }));
 
         Self::bind_events(&tab);
@@ -264,9 +264,11 @@ impl Tab {
                 command.display_name
             )]);
             let sink_events = pty_events.clone();
+            let environment =
+                if command.kind == ShellKind::Cmd { shell::with_cmd_prompt(shell::environment()) } else { shell::environment() };
             let spawned = Pty::spawn(
                 &command.command_line,
-                &shell::environment(),
+                &environment,
                 &start_dir,
                 COLS as i16,
                 ROWS as i16,
@@ -291,6 +293,21 @@ impl Tab {
         tab
     }
 
+    /// The folder the shell is in: the one it last reported, or the one it started in when it
+    /// reports none (WSL, or a shell of the user's own).
+    pub fn current_dir(&self) -> std::path::PathBuf {
+        self.session
+            .directory
+            .as_ref()
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| self.start_dir.clone())
+    }
+
+    /// Each key handler says whether it acted on the key. wxDragon counts a key as consumed
+    /// only when the handler calls skip(false): left alone, the control's own default runs
+    /// too, and a single-line edit field answers the Enter it never needed with the system
+    /// beep -- and a key handled on key down would still be typed as a character.
     fn bind_events(tab: &Rc<RefCell<Tab>>) {
         let t = tab.borrow();
         let weak = Rc::downgrade(tab);
@@ -304,9 +321,7 @@ impl Tab {
                 .unwrap_or(false),
                 _ => false,
             };
-            if !handled {
-                event.skip(true);
-            }
+            event.skip(!handled);
         });
         let w = weak.clone();
         t.input.on_char(move |event| {
@@ -318,9 +333,7 @@ impl Tab {
                 .unwrap_or(false),
                 _ => false,
             };
-            if !handled {
-                event.skip(true);
-            }
+            event.skip(!handled);
         });
         let w = weak.clone();
         t.input.on_text_updated(move |_| {
@@ -336,9 +349,7 @@ impl Tab {
                 .unwrap_or(false),
                 _ => false,
             };
-            if !handled {
-                event.skip(true);
-            }
+            event.skip(!handled);
         });
         let w = weak.clone();
         t.pane.on_char(move |event| {
@@ -350,9 +361,7 @@ impl Tab {
                 .unwrap_or(false),
                 _ => false,
             };
-            if !handled {
-                event.skip(true);
-            }
+            event.skip(!handled);
         });
 
         let w = weak.clone();
@@ -364,9 +373,7 @@ impl Tab {
                 .unwrap_or(false),
                 _ => false,
             };
-            if !handled {
-                event.skip(true);
-            }
+            event.skip(!handled);
         });
         let w = weak.clone();
         t.transcript_ctrl.on_char(move |event| {
@@ -378,9 +385,7 @@ impl Tab {
                 .unwrap_or(false),
                 _ => false,
             };
-            if !handled {
-                event.skip(true);
-            }
+            event.skip(!handled);
         });
     }
 
@@ -705,9 +710,8 @@ impl Tab {
         if self.exited {
             return true;
         }
-        // Enter, Escape and Tab were acted on as keys already. The characters Windows makes
-        // from them still arrive, and a single-line edit field answers each with the system
-        // beep: they stop here.
+        // Enter, Escape and Tab are acted on as keys. Should their characters arrive anyway,
+        // a single-line edit field answers each with the system beep: they stop here.
         if matches!(code, 0x0d | 0x0a | 0x1b | 0x09) {
             return true;
         }
@@ -1006,12 +1010,22 @@ impl Tab {
             }
             return true;
         }
+        // The rich edit acts on these at key down, and being read-only it beeps: they edit
+        // nothing here, so they stop here.
+        if !alt && matches!(code, WXK_RETURN | WXK_NUMPAD_ENTER | WXK_BACK | WXK_DELETE | WXK_NUMPAD_DELETE) {
+            return true;
+        }
         false
     }
 
     /// Typing in the transcript is typing a command: the key goes to the command line (or
     /// the program), and focus with it.
     fn transcript_char(&mut self, code: i32, alt: bool, ctrl: bool) -> bool {
+        // Enter, Ctrl+Enter, Backspace and Escape edit nothing here, and a read-only rich edit
+        // answers each with the system beep: they stop here. Tab is left for moving focus.
+        if matches!(code, 0x0d | 0x0a | 0x08 | 0x1b) && !alt {
+            return true;
+        }
         if self.exited || code < 0x20 || ctrl || alt {
             return false;
         }
@@ -1594,7 +1608,7 @@ impl Tab {
     }
 
     fn did_ring_bell(&mut self) {
-        wxdragon::bell();
+        crate::sounds::bell();
         if self.completion_in_flight.is_some() {
             return;
         }
@@ -1640,14 +1654,10 @@ impl Tab {
 
     // -- Menu actions ---------------------------------------------------------------------
 
-    /// Ctrl+1: the transcript, with the caret where it was left, and nothing said but what the
-    /// screen reader says on arriving. The first time, the caret starts on the last line.
-    /// Commands are Alt+Up and Alt+Down; the end is Ctrl+Shift+E.
+    /// Ctrl+1: the transcript, with the caret on the last line, and nothing said but what the
+    /// screen reader says on arriving. Commands are Alt+Up and Alt+Down from there.
     pub fn focus_transcript(&mut self) {
-        if !self.transcript_visited {
-            self.transcript_visited = true;
-            self.move_caret(self.last_line_start());
-        }
+        self.move_caret(self.last_line_start());
         self.transcript_ctrl.set_focus();
     }
 

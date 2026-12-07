@@ -64,7 +64,11 @@ or in a message box) and nothing opens.
 ## Windows and tabs
 
 File > New Window (Ctrl+Shift+N) opens another terminal window; File > New Tab (Ctrl+Shift+T)
-opens another terminal in this window, as a tab. Ctrl+Tab and Ctrl+Shift+Tab switch tabs.
+opens another terminal in this window, as a tab. Both start in the folder the tab you opened
+them from is in; Settings > General > New tabs and windows start in can make that your home
+folder, or a folder you choose, instead. (PowerShell and the Command Prompt say which folder
+they are in; a shell that does not, such as WSL, gives the folder it started in.)
+Ctrl+Tab and Ctrl+Shift+Tab switch tabs.
 Ctrl+Shift+W closes the tab, and Alt+F4 the window -- each asks first if a program is running
 in it; a shell sitting at its prompt closes without a word.
 
@@ -86,7 +90,7 @@ shell and to programs.
 | Ctrl+Shift+T | New tab |
 | Ctrl+Shift+W | Close tab |
 | Ctrl+Tab, Ctrl+Shift+Tab | Next and previous tab |
-| Ctrl+1 | Focus the transcript, caret where you left it (the last line the first time) |
+| Ctrl+1 | Focus the transcript, caret on the last line |
 | Ctrl+2 | Focus the command line (or program input) |
 | Ctrl+Shift+E | Go to the end of the transcript |
 | Alt+Up, Alt+Down | Previous and next command |
@@ -107,8 +111,8 @@ shell and to programs.
 - Arrows, Ctrl+arrows, Home, End, Ctrl+Home, Ctrl+End, Page Up and Page Down move the caret;
   your screen reader reads what you move over. Shift extends the selection; Ctrl+A selects all
   and Ctrl+C copies.
-- Ctrl+1 goes to the transcript with the caret where you left it -- the first time, on the
-  last line -- and says nothing of its own: your screen reader reads the line you land on.
+- Ctrl+1 goes to the transcript with the caret on the last line, and says nothing of its
+  own: your screen reader reads the line you land on.
 - Alt+Up and Alt+Down step between commands. Each stop lands on the command itself and speaks
   it, plus its exit code if it failed: "git pul, exit code 1". From the middle of a
   command's output, Alt+Up goes to the top of that command first.
@@ -215,7 +219,8 @@ the caret is inside the session, and Ctrl+Shift+O copies that turn's answer.
 - A program's question that waits on the same line -- "Your name:", "Overwrite? [y/N]" -- is
   spoken when it appears. A yes/no prompt is told what Enter alone does: "Press Enter for no."
 - A bell speaks "Attention" plus the last line, which is usually what the program is asking. Claude Code's screen reader mode rings it
-  when it wants your input.
+  when it wants your input. Its sound is Settings > General > Bell sound: the Windows beep,
+  none, or any .wav in the sounds folder beside accessterm.exe -- add your own there.
 - Moving around the transcript and the command line is read by your screen reader itself, with
   its own settings. AccessTerm speaks only what it does on your behalf: landing on a command,
   recalling history, completing, and the like.
@@ -294,7 +299,9 @@ chords). What is spoken follows the program's cursor:
 | Type in insert mode | Nothing: your screen reader's typing echo covers it |
 
 Terminal > Full-Screen Programs holds the settings, remembered between launches: Track the
-Cursor (off brings back plain row-by-row speech), Speak All Symbols, Speak the Bell (off by
+Cursor (off brings back plain row-by-row speech), Process Symbols Inside AccessTerm (on, "how
+are you?" is said as "how are you question mark"; off, the text goes to your screen reader
+as it is and its own punctuation level decides), Speak the Bell (off by
 default: editors ring it at every edge), Indentation (spoken as "indent 4", as tones, or not
 at all) and Count Repeated Symbols ("50 hash"). Ctrl+Shift+J, K and H read the line, word and
 character at the cursor again; Ctrl+Shift+R repeats the last announcement.
@@ -321,10 +328,10 @@ colours programs ask for on and off; they are decoration only and never change w
 File > Settings (Ctrl+,) holds every remembered setting, in tabs; Ctrl+Tab and Ctrl+Shift+Tab
 move between them. Nothing changes until OK.
 
-- **General**: the shell for new tabs, vi-style editing, colours, reading only the selected item
+- **General**: the shell for new tabs, where new tabs and windows start (home, the current tab's folder, or a folder you choose), the bell's sound (each plays as you arrow to it), vi-style editing, colours, reading only the selected item
   in a program's menu, speaking the prompt, adding a period to spoken lines, and trimming the
   transcript when it passes a number of characters.
-- **Full-Screen Programs**: tracking the cursor, speaking all symbols, the bell, indentation,
+- **Full-Screen Programs**: tracking the cursor, processing symbols inside AccessTerm, the bell, indentation,
   and counting repeated symbols.
 - **Output Review**: the heading level of commands, and of turns inside a command (each can be
   Off), removing line drawing and dates, blank lines, line numbers, and how many lines to keep.
@@ -355,7 +362,7 @@ from the command line (`--replace` to replace them), and lists the result.
 
 ## Installing a build
 
-`.\deploy.ps1` builds a release (into CARGO_TARGET_DIR, when that is set, as cargo does) and copies accessterm.exe, nvdaControllerClient.dll, this
+`.\deploy.ps1` builds a release (into CARGO_TARGET_DIR, when that is set, as cargo does) and copies accessterm.exe, nvdaControllerClient.dll, the sounds folder, this
 README and the licence to %USERPROFILE%\stuff\software\accessterm. `-NoBuild` copies the
 last build; `-Destination <folder>` copies somewhere else. Close AccessTerm running from there
 first: Windows will not replace a running program.

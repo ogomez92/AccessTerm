@@ -170,6 +170,8 @@ pub struct Session {
     /// When the coalesced update is due; None when none is scheduled.
     pub update_due: Option<Instant>,
     pub is_running: bool,
+    /// The folder the shell last said it was in (OSC 7 or 9;9), at its prompt.
+    pub directory: Option<String>,
 
     /// What the session has to say to the UI, in order.
     pub events: Vec<SessionEvent>,
@@ -219,6 +221,7 @@ impl Session {
             wiped: false,
             update_due: None,
             is_running: true,
+            directory: None,
             events: Vec::new(),
             outbox: Vec::new(),
             raw_log: raw_path.and_then(|p| open_log(&p, false)),
@@ -346,6 +349,7 @@ impl Session {
             match event {
                 VtEvent::Bell => self.events.push(SessionEvent::Bell),
                 VtEvent::Title(title) => self.events.push(SessionEvent::Title(title)),
+                VtEvent::Directory(path) => self.directory = Some(path),
             }
         }
         let replies = self.terminal.take_replies();

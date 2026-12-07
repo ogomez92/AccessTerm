@@ -1,7 +1,8 @@
 //! File > Settings: every remembered setting, in tabs. Ctrl+Tab and Ctrl+Shift+Tab move between
 //! the tabs, and each tab is an ordinary set of labelled controls.
 //!
-//! - General: the shell, the command line, colours, clearing the transcript, menus in programs.
+//! - General: the shell, where new tabs start, the command line, the bell's sound, colours, clearing the transcript,
+//!   menus in programs.
 //! - Full-Screen Programs: how vim, less and the like are spoken.
 //! - Output Review: what becomes a heading on the review page, and what is left out.
 //! - Review Keywords: the keywords that turn lines into headings.
@@ -18,8 +19,9 @@ use wxdragon::prelude::*;
 use crate::keymap::{self, Parts};
 use crate::narrator::Indentation;
 use crate::review::{self, Keyword, MatchType};
-use crate::settings;
+use crate::settings::{self, NewTabFolder};
 use crate::shell;
+use crate::sounds;
 
 pub const REPEAT_CHOICES: [usize; 8] = [0, 3, 4, 5, 6, 8, 10, 16];
 
@@ -79,6 +81,76 @@ pub fn run(parent: &Frame) -> Option<Changes> {
         .with_selection(Some(shells.iter().position(|(value, _)| *value == current_shell).unwrap_or(0) as u32))
         .build();
     row(&sizer, &shell_label, &shell_choice);
+    // Where new tabs and windows start. The folder field is only for "This folder", and is
+    // disabled (out of the Tab order) otherwise.
+    let folder_label = StaticText::builder(&general).with_label("&New tabs and windows start in:").build();
+    let folder_choice = Choice::builder(&general)
+        .with_choices(vec!["Your home folder".into(), "The folder of the tab they are opened from".into(), "This folder:".into()])
+        .with_selection(Some(match s.new_tab_folder {
+            NewTabFolder::Home => 0,
+            NewTabFolder::Current => 1,
+            NewTabFolder::Custom => 2,
+        }))
+        .build();
+    row(&sizer, &folder_label, &folder_choice);
+    let custom_label = StaticText::builder(&general).with_label("&Folder:").build();
+    let custom_folder = TextCtrl::builder(&general).with_value(&s.new_tab_custom_folder).with_size(Size::new(360, -1)).build();
+    let browse = Button::builder(&general).with_label("Br&owse...").build();
+    {
+        let custom_row = BoxSizer::builder(Orientation::Horizontal).build();
+        custom_row.add(&custom_label, 0, SizerFlag::AlignCenterVertical | SizerFlag::Right, 6);
+        custom_row.add(&custom_folder, 0, SizerFlag::AlignCenterVertical | SizerFlag::Right, 6);
+        custom_row.add(&browse, 0, SizerFlag::AlignCenterVertical, 0);
+        sizer.add_sizer(&custom_row, 0, SizerFlag::All, 6);
+    }
+    let enable_custom = move |on: bool| {
+        custom_label.enable(on);
+        custom_folder.enable(on);
+        browse.enable(on);
+    };
+    enable_custom(s.new_tab_folder == NewTabFolder::Custom);
+    folder_choice.on_selection_changed(move |event| enable_custom(event.get_selection() == Some(2)));
+    {
+        let dialog = dialog;
+        browse.on_click(move |_| {
+            let start = custom_folder.get_value();
+            let start = if start.trim().is_empty() { shell::home_dir().display().to_string() } else { start };
+            let picker = DirDialog::builder(&dialog, "Folder new tabs and windows start in", &start)
+                .with_style(DirDialogStyle::Default.bits() | DirDialogStyle::MustExist.bits())
+                .build();
+            if picker.show_modal() == ID_OK {
+                if let Some(path) = picker.get_path() {
+                    custom_folder.set_value(&path);
+                }
+            }
+            custom_folder.set_focus();
+        });
+    }
+    // The bell: the Windows beep, nothing, or a sound from the sounds folder. Each plays as
+    // it is selected, so arrowing through the list is hearing them.
+    let mut bell_values = vec![sounds::WINDOWS_BEEP.to_string(), sounds::NONE.to_string()];
+    let mut bell_labels = vec!["Windows beep".to_string(), "None".to_string()];
+    for name in sounds::available() {
+        bell_labels.push(sounds::label(&name));
+        bell_values.push(name);
+    }
+    if !bell_values.contains(&s.bell_sound) {
+        // A sound no longer in the folder stays chosen until another is.
+        bell_labels.push(format!("{} (missing)", sounds::label(&s.bell_sound)));
+        bell_values.push(s.bell_sound.clone());
+    }
+    let bell_sound_label = StaticText::builder(&general).with_label("&Bell sound:").build();
+    let bell_sound = Choice::builder(&general)
+        .with_choices(bell_labels)
+        .with_selection(Some(bell_values.iter().position(|v| *v == s.bell_sound).unwrap_or(0) as u32))
+        .build();
+    row(&sizer, &bell_sound_label, &bell_sound);
+    let previews = bell_values.clone();
+    bell_sound.on_selection_changed(move |event| {
+        if let Some(value) = event.get_selection().and_then(|i| previews.get(i as usize)) {
+            sounds::play(value);
+        }
+    });
     let vi = CheckBox::builder(&general).with_label("&Vi-style command line editing").with_value(s.vi_command_line).build();
     sizer.add(&vi, 0, SizerFlag::All, 6);
     let colors = CheckBox::builder(&general).with_label("Show co&lors").with_value(s.show_colors).build();
@@ -117,7 +189,7 @@ pub fn run(parent: &Frame) -> Option<Changes> {
     let track_cursor = CheckBox::builder(&full_screen).with_label("&Track the cursor").with_value(s.track_cursor).build();
     sizer.add(&track_cursor, 0, SizerFlag::All, 6);
     let symbols = CheckBox::builder(&full_screen)
-        .with_label("Speak all &symbols when announcing the cursor")
+        .with_label("Process &symbols inside AccessTerm (on: \"?\" is said as \"question mark\"; off: it goes to the screen reader as \"?\")")
         .with_value(s.speak_symbols)
         .build();
     sizer.add(&symbols, 0, SizerFlag::All, 6);
@@ -223,6 +295,15 @@ pub fn run(parent: &Frame) -> Option<Changes> {
         settings::update(|n| {
             if let Some((value, _)) = shell_choice.get_selection().and_then(|i| shells.get(i as usize)) {
                 n.shell = value.to_string();
+            }
+            n.new_tab_folder = match folder_choice.get_selection() {
+                Some(0) => NewTabFolder::Home,
+                Some(2) => NewTabFolder::Custom,
+                _ => NewTabFolder::Current,
+            };
+            n.new_tab_custom_folder = custom_folder.get_value().trim().to_string();
+            if let Some(value) = bell_sound.get_selection().and_then(|i| bell_values.get(i as usize)) {
+                n.bell_sound = value.clone();
             }
             n.vi_command_line = vi.get_value();
             n.show_colors = colors.get_value();

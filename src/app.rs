@@ -102,7 +102,7 @@ pub fn start(launch: crate::launch::Launch) {
         app.set_exit_on_frame_delete(false);
     }
     FIRST_LAUNCH.with(|l| *l.borrow_mut() = Some(launch));
-    open_window();
+    open_window(None);
 }
 
 /// The menu bar. Every shortcut on it comes from the key bindings (File > Settings > Key
@@ -150,7 +150,7 @@ fn build_menu_bar() -> MenuBar {
     let full_screen = Menu::builder()
         .append_check_item(id::TRACK_CURSOR, &k("track_cursor", "&Track the Cursor"), "Speak full-screen programs by where the cursor is")
         .append_separator()
-        .append_check_item(id::SPEAK_SYMBOLS, &k("speak_symbols", "Speak All &Symbols When Announcing"), "")
+        .append_check_item(id::SPEAK_SYMBOLS, &k("speak_symbols", "Process &Symbols Inside AccessTerm"), "")
         .append_check_item(id::SPEAK_BELL, &k("speak_bell", "Speak the &Bell"), "")
         .append_separator()
         .build();
@@ -247,7 +247,8 @@ fn refresh_all_checks() {
     }
 }
 
-pub fn open_window() -> Rc<TermWindow> {
+/// Opens a window. `from` is the folder of the terminal it was opened from, if any.
+pub fn open_window(from: Option<std::path::PathBuf>) -> Rc<TermWindow> {
     let count = windows().len();
     let frame = Frame::builder()
         .with_title("AccessTerm")
@@ -309,7 +310,7 @@ pub fn open_window() -> Rc<TermWindow> {
         }
     });
 
-    window.add_tab();
+    window.add_tab(from);
     if count == 0 {
         window.frame.centre();
     }
@@ -335,8 +336,21 @@ impl TermWindow {
         self.tabs.borrow().get(index).cloned()
     }
 
-    fn add_tab(&self) {
-        let launch = FIRST_LAUNCH.with(|l| l.borrow_mut().take()).unwrap_or_default();
+    /// The folder the selected terminal is in, for one opened from it.
+    fn current_dir(&self) -> Option<std::path::PathBuf> {
+        let tab = self.active_tab()?;
+        let dir = tab.try_borrow().ok()?.current_dir();
+        Some(dir)
+    }
+
+    /// Adds a terminal. `from` is the folder of the terminal it was opened from, if any; where
+    /// it starts is the setting's choice (File > Settings > General). A folder given on the
+    /// command line wins, for the first terminal.
+    fn add_tab(&self, from: Option<std::path::PathBuf>) {
+        let mut launch = FIRST_LAUNCH.with(|l| l.borrow_mut().take()).unwrap_or_default();
+        if launch.dir.is_none() {
+            launch.dir = Some(shell::new_terminal_dir(from));
+        }
         let tab = Tab::new(&self.notebook, self.hwnd, launch);
         let panel = tab.borrow().panel;
         let title = tab.borrow().title.clone();
@@ -407,9 +421,9 @@ impl TermWindow {
     fn menu(&self, menu_id: i32) {
         match menu_id {
             id::NEW_WINDOW => {
-                open_window();
+                open_window(self.current_dir());
             }
-            id::NEW_TAB => self.add_tab(),
+            id::NEW_TAB => self.add_tab(self.current_dir()),
             id::CLOSE_TAB => self.close_active_tab(),
             id::CLOSE_WINDOW => self.frame.close(false),
             id::EXIT => quit(),
@@ -464,7 +478,7 @@ impl TermWindow {
             }
             id::SPEAK_SYMBOLS => {
                 settings::update(|s| s.speak_symbols = !s.speak_symbols);
-                self.announce(if settings::get().speak_symbols { "Speak all symbols on" } else { "Speak all symbols off" });
+                self.announce(if settings::get().speak_symbols { "Processing symbols inside AccessTerm" } else { "Symbols left to the screen reader" });
             }
             id::SPEAK_BELL => {
                 settings::update(|s| s.speak_bell_in_full_screen = !s.speak_bell_in_full_screen);

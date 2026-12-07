@@ -43,4 +43,11 @@ New-Item -ItemType Directory -Force -Path $Destination | Out-Null
 foreach ($file in $files) {
     Copy-Item -LiteralPath $file -Destination $Destination -Force
 }
+# The bell sounds. Sounds added to the deployed folder by hand are left alone.
+$sounds = Join-Path $root 'sounds'
+if (Test-Path $sounds) {
+    $soundsDest = Join-Path $Destination 'sounds'
+    New-Item -ItemType Directory -Force -Path $soundsDest | Out-Null
+    Copy-Item -Path (Join-Path $sounds '*') -Destination $soundsDest -Force
+}
 Write-Host "Deployed AccessTerm to $Destination"

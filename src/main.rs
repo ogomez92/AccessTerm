@@ -16,6 +16,7 @@ mod session;
 mod settings;
 mod settings_dialog;
 mod shell;
+mod sounds;
 mod speech;
 mod tab;
 mod timestamps;

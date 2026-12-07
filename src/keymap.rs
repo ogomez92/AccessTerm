@@ -56,7 +56,7 @@ pub const COMMANDS: &[Command] = &[
     command("vi_mode", "Vi-style command line editing on or off", ""),
     command("show_colors", "Show colors on or off", ""),
     command("track_cursor", "Track the cursor on or off", ""),
-    command("speak_symbols", "Speak all symbols on or off", ""),
+    command("speak_symbols", "Process symbols inside AccessTerm on or off", ""),
     command("speak_bell", "Speak the bell on or off", ""),
     command("help", "Help", ""),
 ];

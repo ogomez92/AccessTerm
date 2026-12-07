@@ -17,6 +17,9 @@ pub struct Settings {
     pub speak_symbols: bool,
     /// Say "Attention" for the bell in a full-screen program.
     pub speak_bell_in_full_screen: bool,
+    /// What the bell sounds like: a .wav in the sounds folder, "" for the Windows beep, or
+    /// "none" (see sounds.rs).
+    pub bell_sound: String,
     pub indentation: Indentation,
     /// A run of this many identical symbols or more is said as a count. 0 is off.
     pub repeat_threshold: usize,
@@ -53,6 +56,21 @@ pub struct Settings {
     pub review_turn_level: u8,
     /// Shortcuts changed from their defaults, by command name; empty for none.
     pub key_bindings: std::collections::BTreeMap<String, String>,
+    /// Where new tabs and windows start.
+    pub new_tab_folder: NewTabFolder,
+    /// The folder for NewTabFolder::Custom.
+    pub new_tab_custom_folder: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NewTabFolder {
+    /// The user's home folder.
+    Home,
+    /// The folder the terminal it was opened from is in.
+    Current,
+    /// new_tab_custom_folder.
+    Custom,
 }
 
 impl Default for Settings {
@@ -61,6 +79,7 @@ impl Default for Settings {
             track_cursor: true,
             speak_symbols: true,
             speak_bell_in_full_screen: false,
+            bell_sound: String::new(),
             indentation: Indentation::Spoken,
             repeat_threshold: 4,
             vi_command_line: false,
@@ -80,6 +99,8 @@ impl Default for Settings {
             review_command_level: 1,
             review_turn_level: 1,
             key_bindings: std::collections::BTreeMap::new(),
+            new_tab_folder: NewTabFolder::Current,
+            new_tab_custom_folder: String::new(),
         }
     }
 }

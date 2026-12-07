@@ -179,6 +179,29 @@ pub fn use_own_webview_folder(folder: &std::path::Path) {
     }
 }
 
+/// The Command Prompt's environment: its PROMPT (the user's, or cmd's own $P$G) with the folder
+/// reported in front of it, unseen, so a new tab can start where this one is.
+pub fn with_cmd_prompt(mut env: Vec<(String, String)>) -> Vec<(String, String)> {
+    let current = env.iter().find(|(k, _)| k.eq_ignore_ascii_case("PROMPT")).map(|(_, v)| v.clone());
+    let prompt = current.filter(|p| !p.is_empty()).unwrap_or_else(|| "$P$G".into());
+    env.retain(|(k, _)| !k.eq_ignore_ascii_case("PROMPT"));
+    env.push(("PROMPT".into(), format!("$E]9;9;$P$E\\{prompt}")));
+    env
+}
+
+/// Where a new terminal starts, by the setting: its home, the folder the terminal it was
+/// opened from is in, or a folder of the user's choosing. One that is gone means home.
+pub fn new_terminal_dir(current: Option<PathBuf>) -> PathBuf {
+    use settings::NewTabFolder;
+    let s = settings::get();
+    let chosen = match s.new_tab_folder {
+        NewTabFolder::Home => None,
+        NewTabFolder::Current => current,
+        NewTabFolder::Custom => Some(PathBuf::from(s.new_tab_custom_folder.trim())).filter(|p| !p.as_os_str().is_empty()),
+    };
+    chosen.filter(|p| p.is_dir()).unwrap_or_else(home_dir)
+}
+
 /// Where every terminal starts: the user's home, as Windows Terminal's do.
 pub fn home_dir() -> PathBuf {
     std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\"))
@@ -262,6 +285,12 @@ if (-not $global:__AccessTermLoaded) {
             $out += $global:__AccessTermEsc + ']133;D;' + $code + $global:__AccessTermBel
             $global:__AccessTermRunning = $false
         }
+        # The folder, for a new tab that starts where this one is. The file system's, even
+        # when the location is the registry or another drive provider.
+        try {
+            $folder = $executionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath
+            if ($folder) { $out += $global:__AccessTermEsc + ']9;9;' + $folder + $global:__AccessTermBel }
+        } catch {}
         $out += $global:__AccessTermEsc + ']133;A' + $global:__AccessTermBel
         $text = $null
         if ($global:__AccessTermPrompt) { $text = & $global:__AccessTermPrompt }
