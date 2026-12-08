@@ -61,6 +61,11 @@ windows opened afterwards start in your home folder with your usual shell. A fol
 exist, or an option AccessTerm does not know, is reported (in the console it was started from,
 or in a message box) and nothing opens.
 
+Only one AccessTerm runs at a time. Starting it again, with a folder or without, opens a new tab
+in the one already running -- in that folder, with that command and shell -- and brings its
+window to the front; the second copy exits at once. (A portable copy in another folder, with
+settings of its own, is a separate AccessTerm.) This is also why remote access has one server.
+
 ## Windows and tabs
 
 File > New Window (Ctrl+Shift+N) opens another terminal window; File > New Tab (Ctrl+Shift+T)
@@ -94,6 +99,7 @@ shell and to programs.
 | Ctrl+2 | Focus the command line (or program input) |
 | Ctrl+Shift+E | Go to the end of the transcript |
 | Alt+Up, Alt+Down | Previous and next command |
+| Alt+Shift+Up, Alt+Shift+Down | Previous and next message in a Claude Code session |
 | Ctrl+Shift+O | Copy the output of the command the caret is in |
 | Ctrl+Shift+C | Copy the entire transcript |
 | Ctrl+V | Paste |
@@ -138,6 +144,13 @@ shell and to programs.
   and **Ctrl+L** go to the shell; **Ctrl+Z** on an empty line sends Control-Z (end of input on
   Windows), and otherwise undoes. **Escape** and **Shift+Tab** go to the program (Escape
   interrupts Claude Code; Shift+Tab cycles its modes).
+- **Number keys** go straight to a program that reads single keys. A "press 1 to 5" menu,
+  `choice`, or a Claude Code question waits for one key, not a line, so a digit typed on an
+  empty command line is sent to it at once instead of waiting for an Enter it never asked
+  for. Backspace on the empty line takes it back. A program that reads a whole line
+  (`Read-Host`, Python's `input()`) gets its digits on the command line as usual. AccessTerm
+  tells the two apart by asking Windows how the console is reading input at that moment.
+  Backspace says which digit it took back. Settings > General turns this off.
 - **Ctrl+V** pastes. A single line is inserted for you to look at before it runs. A paste with
   several lines is not flattened onto one -- line breaks carry meaning -- so it is saved as a
   script and the command that runs it is put on the line instead; press Enter to run it, and
@@ -164,9 +177,10 @@ than one copy per frame.
 Clearing the screen (cls, Clear-Host, Ctrl+L) does not clear the transcript: it is a record,
 not a screen. Lines already there keep their text, and what comes next starts new lines.
 Edit > Clear Transcript empties it. So that a long session stays quick to move around in,
-once the transcript passes 100,000 characters its oldest lines are trimmed, down to three
-quarters of that, so it is not trimmed again at every line; the newest output, and your place
-in it, stay as they were, and so does everything the output review shows from them. File >
+once the transcript passes 100,000 characters its oldest lines are trimmed: only as many as it
+takes to be back under the limit, so it always holds as much as the limit allows. The newest
+output, and your place in it, stay as they were, and so does everything the output review
+shows from them. File >
 Settings > General changes the limit or turns this off.
 
 ## Command blocks
@@ -191,6 +205,13 @@ everything still works, with one thing to work on.
 Claude Code marks the start of each turn and prints your question behind a "you:" label. Each
 becomes a block nested inside the claude command: Alt+Up and Alt+Down move between turns while
 the caret is inside the session, and Ctrl+Shift+O copies that turn's answer.
+
+Inside a turn, Claude Code's screen reader mode starts each message with a label: `you:`,
+`claude:`, `thinking:`, `tool:`, `tool error:`, `error:`, `warning:`, `Permission Required:`
+and `Cost:`. Alt+Shift+Up and Alt+Shift+Down move between those lines and speak the one you land
+on, so you can go through a long turn reply by reply and tool by tool. From the middle of a
+message, Alt+Shift+Up goes to its start first. They work while the caret is inside a Claude
+Code session, or on the prompt just after one.
 
 ## What gets spoken
 
@@ -229,6 +250,70 @@ Speech goes to NVDA through its controller client (and to a braille display as a
 message), to JAWS through its API, and to Narrator or any other screen reader as UI Automation
 notifications. Help > About says which is being used.
 
+## Remote access
+
+Terminal > Remote Access (off by default) lets a browser on another computer, or a phone, use
+every terminal of this AccessTerm: read the output, type commands, send keys. Whoever signs in
+can run anything as you, so it is set up in File > Settings > Remote, and it is guarded:
+
+- **It listens only on the network adapters you tick.** The first time, only Tailscale is
+  ticked. Ticking anything else -- your home Wi-Fi, or another VPN, which on a company VPN
+  means the whole company -- asks first, and on an adapter other than Tailscale its public
+  IPv6 addresses are left out, so the internet at large cannot reach it. Adapters that
+  connect later (Tailscale starting after AccessTerm) are picked up within a few seconds.
+- **Everything is encrypted (TLS 1.2 or 1.3, with post-quantum key exchange where the browser
+  has it).** AccessTerm makes its own certificate the first time, beside its settings
+  (remote-cert.pem and remote-key.pem). No authority vouches for it, so the browser warns once:
+  check that the fingerprint it shows is the one in Settings > Remote before going on. Or use a
+  certificate of your own, such as the one `tailscale cert` makes for your machine's name, and
+  there is no warning. Make a New Certificate replaces AccessTerm's.
+- **A user name and password**, the password at least 10 characters and stored only as a
+  PBKDF2 hash; once it is set, settings.json and the certificate's key can be opened only by
+  you. After three wrong tries an address waits 30 seconds, then a minute, and so on up to an
+  hour, and an address checks one password at a time. Many failures from anywhere stop
+  sign-ins for a while, except from an address you have signed in from. Every sign-in, and
+  every failure, is spoken here: "Remote sign-in from 100.101.1.2".
+- A session is a random token in a cookie only this page can read or send, good for 12 hours
+  unused or a week at most. Sign Out, a new password or user name, or turning remote access off
+  ends every session.
+
+Settings > Remote lists the addresses to open, such as https://100.101.102.103:7443/. The page:
+
+- **Terminals**: every tab of every window. Choose one to watch; the one in front here is
+  chosen first. New Tab opens one here.
+- **Output**: the transcript, one line per line, with each command a heading (H in browse
+  mode jumps between them), or the screen of a full-screen program. Each command, and each
+  turn of a Claude Code session, is a region, as in the output review: "Command 3", "Turn 2",
+  ending with "End of turn 2." and a separator once it is over. It is not in the Tab
+  order: read it with the screen reader's browse mode. Alt+End puts you on the newest line,
+  and Alt+1 to Alt+0 speak the last line, the 2nd from the end, ... the 10th, as here (blank
+  lines and lines of only symbols skipped), from anywhere on the page.
+- **New output is spoken**, as AccessTerm would speak it here, through a live region; Speak
+  New Output turns that off. It is spoken for the terminal you watch, in front here or not.
+  When output floods in, only the newest 30 lines are spoken ("40 lines skipped" first), and
+  they interrupt what was still queued, as here.
+- **The command line**: Enter sends, Shift+Enter starts a new line; several lines at the
+  prompt run as a script, as a paste does here. Up and Down recall what you sent from this
+  page, or go to the program while one runs. Ctrl+C (with nothing selected), Ctrl+D and Ctrl+L
+  go to the program. So does Escape, but a screen reader in focus mode usually keeps the Escape
+  key to leave the field: Ctrl+[ is the terminal's own Escape, and always gets through. A digit
+  on an empty line goes straight to a program that reads single keys; Backspace on the empty
+  line takes it back. Paste pastes into the field, to look at before sending.
+- **Complete**, the button before Send, is Tab: Tab itself moves focus on, so the page never
+  traps the keyboard. At PowerShell's prompt the shell completes the line and it comes back to
+  the field, completed, and the completed word is spoken (or "No unique completion", with the
+  possibilities); focus goes back to the field. Elsewhere the line and a Tab go to the shell,
+  which completes it on its own line; the field empties, a moment later the completed word is
+  spoken, and what you type next is added to the shell's line when you send it.
+- **Send each key as it is typed**: for programs that want keys, not lines. While a
+  full-screen program has the screen this is how the field works anyway. Tab still moves
+  focus out, so the page never traps you; Tab is on the Keys toolbar.
+- **The Keys toolbar**: keys a browser, a phone keyboard or a screen reader would keep for
+  itself -- Escape, Tab, Shift+Tab, Ctrl+C, D, Z, L and R, Enter, Backspace, Delete, the
+  arrows, Home, End, Page Up and Down, y, n, q and Space. It is one stop in the Tab order;
+  the arrow keys move along it. Ctrl and Alt are toggle buttons: press one, then type a key
+  (or press a toolbar key) and it goes with Control or Alt.
+
 ## Reviewing output as a web page
 
 Terminal > Review Output (Ctrl+Shift+V) opens all of this terminal's output as a web page, which
@@ -237,17 +322,24 @@ your screen reader reads in browse mode, the way the NVDA add-on Termview does:
 - Every command you ran is a heading, level 1 by default, and so is each turn of a Claude Code
   session, so `1` (or `h`) jumps from one command to the next. Each has its own level, or Off,
   in File > Settings > Output Review.
-- Lines a keyword matches are headings too: by default "error" and "failed" at level 2 and
-  "warning" at level 3. Press `2` to go through the errors. The elements list (NVDA+F7) lists
-  every heading.
+- Each command, and each turn of a Claude Code session inside it, is a region of the page,
+  named "Command 3" or "Turn 2": your screen reader says so as you enter and leave it, and the
+  landmark keys (D in NVDA, R in JAWS) jump between them. Each ends with a line saying where
+  it ends -- "End of turn 2.", "End of command 3, exit code 1.", or "Turn 4 has not finished."
+  while Claude is still answering -- and a separator.
+- Lines a keyword matches are headings too, at the keyword's level. There are none to start
+  with: add your own, such as "error" at level 2 so `2` goes through the errors, or a regular
+  expression `^claude:` so each of Claude's replies in a Claude Code session is one. The
+  elements list (NVDA+F7) lists every heading.
 - Web and email addresses are links; Enter opens them in your browser or mail program.
 - Progress bars, spinners and the borders of tables and boxes are taken out, and a line that
   was nothing but drawing is left out.
 - Everything else in browse mode works too: find (Ctrl+F in NVDA, Insert+F in JAWS), say all,
   selecting and copying.
 
-The page opens with Copy, Refresh and Close buttons, then a summary: where the output came
-from, when, and how many lines and headings it has. Ctrl+Shift+C copies all of it, F5 refreshes
+The page has Copy, Refresh and Close buttons at the top, then a summary: where the output came
+from, when, and how many lines and headings it has. It opens on its last line, where the newest
+output is, so the arrows read back from there; Ctrl+Home goes to the buttons. Ctrl+Shift+C copies all of it, F5 refreshes
 it with the output as it is now, and Escape closes it and puts you back in the terminal. The
 window is kept, so Ctrl+Shift+V brings it back, refreshed. While a full-screen program has the
 screen, the page shows that screen.
@@ -256,7 +348,7 @@ Keywords are in File > Settings > Review Keywords. Each has the text to look for
 matched (anywhere in the line, whole word only, wildcard with `*` and `?`, or a regular
 expression), a heading level from 1 to 6, and whether it is on. Matching ignores case. When
 several headings would apply to one line (a keyword in a command, say), the most prominent
-level wins. Restore Defaults brings back the three defaults. Expressions are Python's, as in
+level wins. Expressions are Python's, as in
 Termview, so they can look behind and ahead.
 
 File > Settings > Output Review has Termview's other options too:
@@ -329,14 +421,15 @@ File > Settings (Ctrl+,) holds every remembered setting, in tabs; Ctrl+Tab and C
 move between them. Nothing changes until OK.
 
 - **General**: the shell for new tabs, where new tabs and windows start (home, the current tab's folder, or a folder you choose), the bell's sound (each plays as you arrow to it), vi-style editing, colours, reading only the selected item
-  in a program's menu, speaking the prompt, adding a period to spoken lines, and trimming the
-  transcript when it passes a number of characters.
+  in a program's menu, speaking the prompt, adding a period to spoken lines, trimming the
+  transcript when it passes a number of characters, and sending number keys straight to
+  programs that read single keys.
 - **Full-Screen Programs**: tracking the cursor, processing symbols inside AccessTerm, the bell, indentation,
   and counting repeated symbols.
 - **Output Review**: the heading level of commands, and of turns inside a command (each can be
-  Off), removing line drawing and dates, blank lines, line numbers, and how many lines to keep.
+  Off), marking where each command and turn starts and ends, removing line drawing and dates, blank lines, line numbers, and how many lines to keep.
 - **Review Keywords**: the keywords that make lines headings. Add, Edit (or Enter on one),
-  Remove, Restore defaults, Import and Export. Import opens NVDA's settings folder, where
+  Remove, Import and Export. Import opens NVDA's settings folder, where
   Termview keeps termview-keywords.json, and reads that file or any exported one; it then asks
   whether to add the keywords (one you already have takes the imported level) or replace yours
   with them. A regular expression that does not work is left out, and you are told which.
@@ -346,6 +439,9 @@ move between them. Nothing changes until OK.
   your screen reader catches gets in the way. A key that types needs Ctrl or Alt. If the key
   already belongs to another command, you are asked whether to move it. Remove Key leaves a
   command without one; Reset to Default and Reset All undo changes.
+- **Remote**: remote access on or off, the user name and password, the port (7443 by
+  default), the network adapters it listens on, a certificate of your own, the fingerprint of
+  the certificate in use, and the addresses to open. See "Remote access".
 
 ### Portable
 
@@ -379,6 +475,11 @@ first: Windows will not replace a running program.
   to that file, and cancels it.
 - ACCESSTERM_SELFTEST_REVIEW=<file> opens the output review on sample output, writes what the
   page holds (headings, links) and whether its buttons reach the app to that file, and quits.
+- ACCESSTERM_REMOTE_LOG=<file> notes remote access connections that fail before a request.
+- ACCESSTERM_NEW_INSTANCE=1 starts a separate AccessTerm even when one is running.
+- `cargo run --example modeprobe -- "<command line>" <seconds> <file>` reports, twice a second,
+  whether a program in a pseudo console reads lines or single keys (run it detached from a
+  console, as with Start-Process -WindowStyle Hidden).
 
 ## Building
 

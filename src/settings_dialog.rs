@@ -7,6 +7,8 @@
 //! - Output Review: what becomes a heading on the review page, and what is left out.
 //! - Review Keywords: the keywords that turn lines into headings.
 //! - Key Bindings: the key for every command.
+//! - Remote: remote access from a browser -- on or off, who may sign in, which network
+//!   adapters it listens on, and its certificate.
 //!
 //! Nothing is saved until OK.
 
@@ -182,6 +184,11 @@ pub fn run(parent: &Frame) -> Option<Changes> {
         .with_size(Size::new(160, -1))
         .build();
     row(&sizer, &limit_label, &limit);
+    let direct_numbers = CheckBox::builder(&general)
+        .with_label("Send n&umber keys straight to programs that read single keys")
+        .with_value(s.direct_number_keys)
+        .build();
+    sizer.add(&direct_numbers, 0, SizerFlag::All, 6);
     finish(&notebook, &general, sizer, "General");
 
     // -- Full-screen programs ------------------------------------------------------------
@@ -224,6 +231,11 @@ pub fn run(parent: &Frame) -> Option<Changes> {
     let turn_label = StaticText::builder(&output).with_label("&Turns inside a command (Claude Code questions) are headings of:").build();
     let turn_level = Choice::builder(&output).with_choices(level_choices()).with_selection(Some(s.review_turn_level.min(6) as u32)).build();
     row(&sizer, &turn_label, &turn_level);
+    let mark_sections = CheckBox::builder(&output)
+        .with_label("&Mark where each command and turn starts and ends")
+        .with_value(s.review_mark_sections)
+        .build();
+    sizer.add(&mark_sections, 0, SizerFlag::All, 6);
     let note = StaticText::builder(&output).with_label("Lines that match a keyword are headings too: see Review Keywords.").build();
     sizer.add(&note, 0, SizerFlag::All, 6);
     let strip_drawing = CheckBox::builder(&output)
@@ -264,9 +276,14 @@ pub fn run(parent: &Frame) -> Option<Changes> {
     keys_tab(&dialog, &keys_page, &sizer, bindings.clone());
     finish(&notebook, &keys_page, sizer, "Key Bindings");
 
+    // -- Remote --------------------------------------------------------------------------
+    let (remote_page, sizer) = page(&notebook);
+    let remote = remote_tab(&dialog, &remote_page, &sizer, &s.remote);
+    finish(&notebook, &remote_page, sizer, "Remote");
+
     notebook.set_selection(0);
     // Wide enough for every tab to show, so none is behind a scroll arrow.
-    notebook.set_min_size(Size::new(720, -1));
+    notebook.set_min_size(Size::new(800, -1));
     outer.add(&notebook, 1, SizerFlag::Expand | SizerFlag::All, 6);
     let buttons = BoxSizer::builder(Orientation::Horizontal).build();
     let ok = Button::builder(&dialog).with_id(ID_OK).with_label("OK").build();
@@ -279,7 +296,19 @@ pub fn run(parent: &Frame) -> Option<Changes> {
     dialog.centre();
     shell_choice.set_focus();
 
-    let accepted = dialog.show_modal() == ID_OK;
+    // OK stays in the dialog while remote access is set up in a way that cannot work.
+    let (accepted, remote_settings) = loop {
+        if dialog.show_modal() != ID_OK {
+            break (false, None);
+        }
+        match remote.collect(&dialog, &s.remote) {
+            Ok(remote_settings) => break (true, Some(remote_settings)),
+            Err(focus) => {
+                notebook.set_selection(5);
+                focus.set_focus();
+            }
+        }
+    };
     let changes = accepted.then(|| {
         let overrides: BTreeMap<String, String> = keymap::COMMANDS
             .iter()
@@ -312,6 +341,10 @@ pub fn run(parent: &Frame) -> Option<Changes> {
             n.add_periods = add_periods.get_value();
             n.auto_clear = auto_clear.get_value();
             n.auto_clear_limit = limit.value().max(1_000) as usize;
+            n.direct_number_keys = direct_numbers.get_value();
+            if let Some(remote_settings) = remote_settings.clone() {
+                n.remote = remote_settings;
+            }
             n.track_cursor = track_cursor.get_value();
             n.speak_symbols = symbols.get_value();
             n.speak_bell_in_full_screen = bell.get_value();
@@ -325,6 +358,7 @@ pub fn run(parent: &Frame) -> Option<Changes> {
             }
             n.review_command_level = command_level.get_selection().unwrap_or(1).min(6) as u8;
             n.review_turn_level = turn_level.get_selection().unwrap_or(1).min(6) as u8;
+            n.review_mark_sections = mark_sections.get_value();
             n.review_strip_drawing = strip_drawing.get_value();
             n.review_keep_blank_lines = blank_lines.get_value();
             n.review_strip_timestamps = strip_timestamps.get_value();
@@ -367,10 +401,9 @@ fn keywords_tab(dialog: &Dialog, panel: &Panel, sizer: &BoxSizer, keywords: Rc<R
     let add = Button::builder(panel).with_label("&Add...").build();
     let edit = Button::builder(panel).with_label("&Edit...").build();
     let remove = Button::builder(panel).with_label("&Remove").build();
-    let defaults = Button::builder(panel).with_label("Restore &defaults").build();
     let import = Button::builder(panel).with_label("&Import...").build();
     let export = Button::builder(panel).with_label("Ex&port...").build();
-    for button in [&add, &edit, &remove, &defaults, &import, &export] {
+    for button in [&add, &edit, &remove, &import, &export] {
         buttons.add(button, 0, SizerFlag::All, 6);
     }
     sizer.add_sizer(&buttons, 0, SizerFlag::All, 0);
@@ -453,11 +486,6 @@ fn keywords_tab(dialog: &Dialog, panel: &Panel, sizer: &BoxSizer, keywords: Rc<R
             list.set_focus();
         });
     }
-    defaults.on_click(move |_| {
-        *keywords.borrow_mut() = review::default_keywords();
-        fill(&list, &keywords.borrow(), Some(0));
-        list.set_focus();
-    });
 }
 
 /// Asks for a keyword file (Termview's, from NVDA's settings folder, if there is one), reads
@@ -735,4 +763,260 @@ fn shortcut_editor(parent: &Dialog, command: &str, current: &str) -> Option<Stri
     };
     dialog.destroy();
     result
+}
+
+// -- Remote tab -------------------------------------------------------------------------------
+
+/// The Remote tab's controls, read when OK is pressed.
+struct RemoteControls {
+    enabled: CheckBox,
+    username: TextCtrl,
+    password: TextCtrl,
+    confirm: TextCtrl,
+    port: SpinCtrl,
+    /// One check box per adapter: a real check box says whether it is ticked to every screen
+    /// reader, which a check list's items do not.
+    adapters: Vec<CheckBox>,
+    names: Vec<String>,
+    /// Tailscale, or this computer only: chosen without being asked about.
+    trusted: Vec<bool>,
+    cert_file: TextCtrl,
+    key_file: TextCtrl,
+}
+
+impl RemoteControls {
+    /// The settings the tab says, or the control to go back to when they cannot work.
+    fn collect(&self, dialog: &Dialog, old: &settings::RemoteSettings) -> Result<settings::RemoteSettings, Box<dyn WxWidget>> {
+        let title = "Remote Access";
+        let mut new = old.clone();
+        new.enabled = self.enabled.get_value();
+        new.username = self.username.get_value().trim().to_string();
+        new.port = self.port.value().clamp(1, 65_535) as u16;
+        new.interfaces = (0..self.names.len()).filter(|&i| self.adapters[i].get_value()).map(|i| self.names[i].clone()).collect();
+        // Adapters chosen before that are not here now (unplugged, VPN not running) stay
+        // chosen, unless the list was changed.
+        for name in &old.interfaces {
+            if !self.names.iter().any(|n| n.eq_ignore_ascii_case(name)) && !new.interfaces.contains(name) {
+                new.interfaces.push(name.clone());
+            }
+        }
+        new.cert_file = self.cert_file.get_value().trim().to_string();
+        new.key_file = self.key_file.get_value().trim().to_string();
+        let password = self.password.get_value();
+        let confirm = self.confirm.get_value();
+        if !password.is_empty() || !confirm.is_empty() {
+            if password != confirm {
+                warn(dialog, "The two passwords are not the same. Type the new password again in both fields.", title);
+                return Err(Box::new(self.password));
+            }
+            if password.chars().count() < crate::remote::auth::MIN_PASSWORD {
+                let message = format!(
+                    "The password needs at least {} characters. Whoever has it has a shell on this computer.",
+                    crate::remote::auth::MIN_PASSWORD
+                );
+                warn(dialog, &message, title);
+                return Err(Box::new(self.password));
+            }
+            match crate::remote::auth::hash_password(&password) {
+                Ok(hash) => new.password_hash = hash,
+                Err(e) => {
+                    warn(dialog, &format!("The password could not be stored: {e}"), title);
+                    return Err(Box::new(self.password));
+                }
+            }
+        }
+        if (new.cert_file.is_empty()) != (new.key_file.is_empty()) {
+            warn(dialog, "A certificate of your own needs both its certificate file and its key file. Leave both blank to use AccessTerm's own.", title);
+            return Err(Box::new(if new.cert_file.is_empty() { self.cert_file } else { self.key_file }));
+        }
+        if !new.enabled {
+            return Ok(new);
+        }
+        if new.username.is_empty() {
+            warn(dialog, "Remote access needs a user name.", title);
+            return Err(Box::new(self.username));
+        }
+        if new.password_hash.is_empty() {
+            warn(dialog, "Remote access needs a password. Type it in both password fields.", title);
+            return Err(Box::new(self.password));
+        }
+        if new.interfaces.is_empty() {
+            warn(dialog, "Choose at least one network adapter to listen on, such as Tailscale.", title);
+            return Err(match self.adapters.first() {
+                Some(first) => Box::new(*first),
+                None => Box::new(self.port),
+            });
+        }
+        if new.port < 1024 {
+            warn(dialog, "Choose a port from 1024 up.", title);
+            return Err(Box::new(self.port));
+        }
+        // Listening anywhere but Tailscale is asked about each time it is newly chosen.
+        let open: Vec<usize> = (0..self.names.len())
+            .filter(|&i| self.adapters[i].get_value() && !self.trusted[i])
+            .filter(|&i| !old.enabled || !old.interfaces.contains(&self.names[i]))
+            .collect();
+        if !open.is_empty() {
+            let names: Vec<&str> = open.iter().map(|&i| self.names[i].as_str()).collect();
+            let one = names.len() == 1;
+            let message = format!(
+                "{} {} not Tailscale. Anyone who can reach {} -- everyone on that network, or on a company VPN, everyone in the company -- \
+                 can reach the sign-in page, and with the password, a shell on this computer. (Public IPv6 addresses are left out, so \
+                 the internet at large cannot.) Listen on {} anyway?",
+                names.join(", "),
+                if one { "is" } else { "are" },
+                if one { "it" } else { "them" },
+                if one { "it" } else { "them" },
+            );
+            let ask = MessageDialog::builder(dialog, &message, title)
+                .with_style(MessageDialogStyle::YesNo | MessageDialogStyle::NoDefault | MessageDialogStyle::IconWarning)
+                .build();
+            if ask.show_modal() != ID_YES {
+                return Err(Box::new(self.adapters[open[0]]));
+            }
+        }
+        Ok(new)
+    }
+}
+
+fn remote_tab(dialog: &Dialog, panel: &Panel, sizer: &BoxSizer, s: &settings::RemoteSettings) -> RemoteControls {
+    let dialog = *dialog;
+    let warning = StaticText::builder(panel)
+        .with_label(
+            "Remote access lets a browser on another computer or a phone use every terminal here, \
+             reading and typing. Whoever signs in can run anything as you. Listen only on a VPN such as \
+             Tailscale, and use a long password.",
+        )
+        .build();
+    warning.wrap(740);
+    sizer.add(&warning, 0, SizerFlag::All, 6);
+    let enabled = CheckBox::builder(panel).with_label("&Enable remote access").with_value(s.enabled).build();
+    sizer.add(&enabled, 0, SizerFlag::All, 6);
+    // Moving into the tab does not read the warning above; ticking the box does.
+    enabled.on_toggled(move |event| {
+        if event.is_checked() {
+            crate::speech::speak(
+                "Whoever signs in can run anything as you. Listen only on a VPN such as Tailscale, and use a long password.",
+                false,
+            );
+        }
+    });
+
+    let username_label = StaticText::builder(panel).with_label("&User name:").build();
+    let username = TextCtrl::builder(panel).with_value(&s.username).with_size(Size::new(260, -1)).build();
+    row(sizer, &username_label, &username);
+    let password_text = if s.password_hash.is_empty() {
+        "Pass&word:".to_string()
+    } else {
+        "New pass&word (blank keeps the current one):".to_string()
+    };
+    let password_label = StaticText::builder(panel).with_label(&password_text).build();
+    let password = TextCtrl::builder(panel).with_style(TextCtrlStyle::Password).with_size(Size::new(260, -1)).build();
+    row(sizer, &password_label, &password);
+    let confirm_label = StaticText::builder(panel).with_label("&Confirm password:").build();
+    let confirm = TextCtrl::builder(panel).with_style(TextCtrlStyle::Password).with_size(Size::new(260, -1)).build();
+    row(sizer, &confirm_label, &confirm);
+    let port_label = StaticText::builder(panel).with_label("&Port:").build();
+    let port = SpinCtrl::builder(panel).with_range(1024, 65_535).with_initial_value(s.port.max(1024) as i32).with_size(Size::new(120, -1)).build();
+    row(sizer, &port_label, &port);
+
+    // The adapters: VPNs are chosen the first time; after that, what was chosen.
+    let adapters_found = crate::remote::net::adapters();
+    let chosen = if s.interfaces.is_empty() { crate::remote::net::default_interfaces(&adapters_found) } else { s.interfaces.clone() };
+    let adapters_label = StaticText::builder(panel).with_label("&Listen only on these network adapters:").build();
+    sizer.add(&adapters_label, 0, SizerFlag::Left | SizerFlag::Right | SizerFlag::Top, 6);
+    let mut adapters = Vec::new();
+    let mut names = Vec::new();
+    let mut trusted = Vec::new();
+    for adapter in &adapters_found {
+        if adapter.addresses.is_empty() && !chosen.iter().any(|c| c.eq_ignore_ascii_case(&adapter.name)) {
+            continue;
+        }
+        let check = CheckBox::builder(panel)
+            .with_label(&adapter.describe().replace('&', "&&"))
+            .with_value(chosen.iter().any(|c| c.eq_ignore_ascii_case(&adapter.name)))
+            .build();
+        sizer.add(&check, 0, SizerFlag::Left | SizerFlag::Right, 12);
+        adapters.push(check);
+        names.push(adapter.name.clone());
+        trusted.push(adapter.is_tailscale() || adapter.is_loopback());
+    }
+    if adapters.is_empty() {
+        let none = StaticText::builder(panel).with_label("No network adapter with an address was found.").build();
+        sizer.add(&none, 0, SizerFlag::Left | SizerFlag::Right, 12);
+    }
+
+    let cert_label = StaticText::builder(panel).with_label("Certificate &file of your own, PEM (blank for AccessTerm's own):").build();
+    let cert_file = TextCtrl::builder(panel).with_value(&s.cert_file).with_size(Size::new(560, -1)).build();
+    let cert_browse = Button::builder(panel).with_label("&Browse for certificate...").build();
+    let key_label = StaticText::builder(panel).with_label("&Key file, PEM:").build();
+    let key_file = TextCtrl::builder(panel).with_value(&s.key_file).with_size(Size::new(560, -1)).build();
+    let key_browse = Button::builder(panel).with_label("Brow&se for key...").build();
+    for (label, field, button) in [(&cert_label, &cert_file, &cert_browse), (&key_label, &key_file, &key_browse)] {
+        sizer.add(label, 0, SizerFlag::Left | SizerFlag::Right | SizerFlag::Top, 6);
+        let line = BoxSizer::builder(Orientation::Horizontal).build();
+        line.add(field, 0, SizerFlag::AlignCenterVertical | SizerFlag::Right, 6);
+        line.add(button, 0, SizerFlag::AlignCenterVertical, 0);
+        sizer.add_sizer(&line, 0, SizerFlag::All, 6);
+    }
+    for (field, button, what) in [(cert_file, cert_browse, "certificate"), (key_file, key_browse, "key")] {
+        button.on_click(move |_| {
+            let picker = FileDialog::builder(&dialog)
+                .with_message(&format!("The {what} file (PEM)"))
+                .with_wildcard("PEM files (*.pem;*.crt;*.key)|*.pem;*.crt;*.key|All files (*.*)|*.*")
+                .with_style(FileDialogStyle::Open | FileDialogStyle::FileMustExist)
+                .build();
+            if picker.show_modal() == ID_OK {
+                if let Some(path) = picker.get_path() {
+                    field.set_value(&path);
+                }
+            }
+            field.set_focus();
+        });
+    }
+
+    let fingerprint_label = StaticText::builder(panel)
+        .with_label("Certificate fingerprint, SHA-256, to compare with the one your browser shows:")
+        .build();
+    let fingerprint = TextCtrl::builder(panel)
+        .with_style(TextCtrlStyle::ReadOnly)
+        .with_value(&crate::remote::cert::fingerprint(&s.cert_file).unwrap_or_else(|| "None yet: made when remote access starts".into()))
+        .with_size(Size::new(740, -1))
+        .build();
+    sizer.add(&fingerprint_label, 0, SizerFlag::Left | SizerFlag::Right | SizerFlag::Top, 6);
+    sizer.add(&fingerprint, 0, SizerFlag::Expand | SizerFlag::All, 6);
+    let renew = Button::builder(panel).with_label("Make a &new certificate").build();
+    sizer.add(&renew, 0, SizerFlag::All, 6);
+    let ticked: Vec<(CheckBox, String)> = adapters.iter().copied().zip(names.iter().cloned()).collect();
+    renew.on_click(move |_| {
+        let (cert, key) = (crate::remote::cert::own_cert_path(), crate::remote::cert::own_key_path());
+        let chosen: Vec<String> = ticked.iter().filter(|(c, _)| c.get_value()).map(|(_, n)| n.clone()).collect();
+        match crate::remote::cert::make(&cert, &key, &crate::remote::net::chosen_addresses(&chosen)) {
+            Ok(()) => {
+                fingerprint.set_value(&crate::remote::cert::fingerprint("").unwrap_or_default());
+                // A running server takes it up now.
+                let _ = crate::remote::configure();
+                crate::speech::speak("New certificate made. Browsers will ask about it again.", true);
+            }
+            Err(e) => warn(&dialog, &format!("The certificate could not be made: {e}"), "Remote Access"),
+        }
+        fingerprint.set_focus();
+    });
+
+    let status = crate::remote::status_lines();
+    let status_text = if status.is_empty() {
+        "Remote access is off.".to_string()
+    } else {
+        status.iter().map(|l| if l.starts_with("https://") { format!("Open {l}") } else { l.clone() }).collect::<Vec<_>>().join("\n")
+    };
+    let status_label = StaticText::builder(panel).with_label("&Addresses to open in a browser:").build();
+    let status_field = TextCtrl::builder(panel)
+        .with_style(TextCtrlStyle::MultiLine | TextCtrlStyle::ReadOnly)
+        .with_value(&status_text)
+        .with_size(Size::new(740, 70))
+        .build();
+    sizer.add(&status_label, 0, SizerFlag::Left | SizerFlag::Right | SizerFlag::Top, 6);
+    sizer.add(&status_field, 0, SizerFlag::Expand | SizerFlag::All, 6);
+
+    RemoteControls { enabled, username, password, confirm, port, adapters, names, trusted, cert_file, key_file }
 }

@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="referrer" content="same-origin">
+<title>Sign in - AccessTerm remote</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body class="login">
+<main>
+<h1>Sign in to AccessTerm</h1>
+<p>The user name and password set in AccessTerm, under File, Settings, Remote.</p>
+{error}
+<form method="post" action="/login">
+<p class="field">
+<label for="username">User name</label>
+<input id="username" name="username" type="text" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" required{field_attrs} autofocus>
+</p>
+<p class="field">
+<label for="password">Password</label>
+<input id="password" name="password" type="password" autocomplete="current-password" required{field_attrs}>
+</p>
+<p><button type="submit">Sign in</button></p>
+</form>
+</main>
+</body>
+</html>

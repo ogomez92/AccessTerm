@@ -44,6 +44,8 @@ mod id {
     pub const GO_TO_END: i32 = 5023;
     pub const PREVIOUS_COMMAND: i32 = 5024;
     pub const NEXT_COMMAND: i32 = 5025;
+    pub const PREVIOUS_MESSAGE: i32 = 5027;
+    pub const NEXT_MESSAGE: i32 = 5022;
     pub const COPY_OUTPUT: i32 = 5026;
     pub const SPEAK_OUTPUT: i32 = 5028;
     pub const VI_MODE: i32 = 5029;
@@ -68,6 +70,7 @@ mod id {
     pub const SETTINGS: i32 = 5072;
     pub const CLEAR_TRANSCRIPT: i32 = 5073;
     pub const REVIEW_OUTPUT: i32 = 5074;
+    pub const REMOTE_ACCESS: i32 = 5075;
     /// Read Recent Line: RECENT_BASE + n, n from 1 to 10.
     pub const RECENT_BASE: i32 = 5300;
     /// Count Repeated Symbols: REPEAT_BASE + threshold.
@@ -93,8 +96,13 @@ fn windows() -> Vec<Rc<TermWindow>> {
 }
 
 thread_local! {
-    /// What the command line asked for, kept for the first terminal of the first window.
+    /// What the command line asked for, kept for the next terminal opened: the first of the
+    /// first window, or one another launch asked for.
     static FIRST_LAUNCH: RefCell<Option<crate::launch::Launch>> = const { RefCell::new(None) };
+    /// The window last activated: where tabs asked for from outside go.
+    static LAST_ACTIVE: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+    /// When the work shared by all windows last ran (see `global_tick`).
+    static LAST_GLOBAL_TICK: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
 }
 
 pub fn start(launch: crate::launch::Launch) {
@@ -103,6 +111,77 @@ pub fn start(launch: crate::launch::Launch) {
     }
     FIRST_LAUNCH.with(|l| *l.borrow_mut() = Some(launch));
     open_window(None);
+    if let Some(problem) = crate::remote::configure() {
+        speech::speak(&problem, false);
+    }
+}
+
+/// The window in front, or the one last in front.
+fn front_window() -> Option<Rc<TermWindow>> {
+    let all = windows();
+    let last = LAST_ACTIVE.with(|l| l.get());
+    all.iter().find(|w| w.hwnd == last).cloned().or_else(|| all.last().cloned())
+}
+
+/// Brings a window to the front, restored if it was minimized.
+fn bring_to_front(window: &TermWindow) {
+    if window.frame.is_iconized() {
+        window.frame.iconize(false);
+    }
+    window.frame.show(true);
+    window.frame.raise();
+    unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow(window.hwnd as _);
+    }
+}
+
+/// Work for all windows together, run from whichever window's timer comes first: launches
+/// forwarded from another copy of AccessTerm, and remote access.
+fn global_tick() {
+    let now = Instant::now();
+    let due = LAST_GLOBAL_TICK.with(|t| {
+        let due = t.get().is_none_or(|last| now.duration_since(last) >= std::time::Duration::from_millis(30));
+        if due {
+            t.set(Some(now));
+        }
+        due
+    });
+    if !due {
+        return;
+    }
+    for request in crate::single_instance::take_requests() {
+        let Some(window) = front_window() else { break };
+        FIRST_LAUNCH.with(|l| *l.borrow_mut() = Some(request.into_launch()));
+        window.add_tab(None);
+        bring_to_front(&window);
+    }
+    let all = windows();
+    let mut tabs = Vec::new();
+    for (w, window) in all.iter().enumerate() {
+        let active = window.active_index();
+        for (i, tab) in window.tabs.borrow().iter().enumerate() {
+            tabs.push(crate::remote::TabRef { window: w, index: i, selected: Some(i) == active, tab: tab.clone() });
+        }
+    }
+    let (new_tabs, notices) = crate::remote::sync(&tabs);
+    drop(tabs);
+    if new_tabs > 0 {
+        if let Some(window) = front_window() {
+            for _ in 0..new_tabs.min(5) {
+                // A tab opened from a browser does not take focus from whoever is here.
+                let focused = focused_hwnd();
+                window.add_tab(None);
+                if !focused.is_null() {
+                    unsafe {
+                        windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus(focused);
+                    }
+                }
+            }
+        }
+    }
+    for notice in notices {
+        speech::speak(&notice, false);
+    }
 }
 
 /// The menu bar. Every shortcut on it comes from the key bindings (File > Settings > Key
@@ -163,6 +242,8 @@ fn build_menu_bar() -> MenuBar {
     }
 
     let terminal = Menu::builder()
+        .append_check_item(id::REMOTE_ACCESS, &k("remote_access", "Re&mote Access"), "Let a browser on another computer or a phone use these terminals")
+        .append_separator()
         .append_item(id::FOCUS_TRANSCRIPT, &k("focus_transcript", "Focus &Transcript"), "")
         .append_item(id::FOCUS_COMMAND, &k("focus_command", "Focus &Command Line"), "")
         .append_item(id::GO_TO_END, &k("go_to_end", "Go to &End of Transcript"), "")
@@ -170,6 +251,8 @@ fn build_menu_bar() -> MenuBar {
         .append_separator()
         .append_item(id::PREVIOUS_COMMAND, &k("previous_command", "&Previous Command"), "")
         .append_item(id::NEXT_COMMAND, &k("next_command", "&Next Command"), "")
+        .append_item(id::PREVIOUS_MESSAGE, &k("previous_message", "Previous Messa&ge"), "In a Claude Code session: the message before, a question, a reply or a tool")
+        .append_item(id::NEXT_MESSAGE, &k("next_message", "Next Mess&age"), "In a Claude Code session: the next message, a question, a reply or a tool")
         .append_item(id::COPY_OUTPUT, &k("copy_output", "Copy &Output of This Command"), "")
         .append_separator()
         .append_check_item(id::SPEAK_OUTPUT, &k("speak_output", "&Speak Output"), "")
@@ -226,6 +309,7 @@ fn refresh_checks(window: &TermWindow) {
     bar.check_item(id::TRACK_CURSOR, s.track_cursor);
     bar.check_item(id::SPEAK_SYMBOLS, s.speak_symbols);
     bar.check_item(id::SPEAK_BELL, s.speak_bell_in_full_screen);
+    bar.check_item(id::REMOTE_ACCESS, s.remote.enabled);
     let indent = match s.indentation {
         Indentation::Off => id::INDENT_OFF,
         Indentation::Tones => id::INDENT_TONES,
@@ -298,6 +382,7 @@ pub fn open_window(from: Option<std::path::PathBuf>) -> Rc<TermWindow> {
     window.frame.on_activate(move |event| {
         if let Some(window) = weak.upgrade() {
             speech::set_window(window.hwnd);
+            LAST_ACTIVE.with(|l| l.set(window.hwnd));
             refresh_checks(&window);
         }
         event.skip(true);
@@ -395,6 +480,7 @@ impl TermWindow {
     }
 
     fn tick(&self) {
+        global_tick();
         let now = Instant::now();
         let tabs = self.tabs.borrow().clone();
         for tab in tabs {
@@ -445,6 +531,8 @@ impl TermWindow {
             id::GO_TO_END => self.with_active(|t| t.go_to_end()),
             id::PREVIOUS_COMMAND => self.with_active(|t| t.step_command(-1)),
             id::NEXT_COMMAND => self.with_active(|t| t.step_command(1)),
+            id::PREVIOUS_MESSAGE => self.with_active(|t| t.step_message(-1)),
+            id::NEXT_MESSAGE => self.with_active(|t| t.step_message(1)),
             id::COPY_OUTPUT => self.with_active(|t| t.copy_block_output()),
             id::READ_CURSOR_LINE => self.with_active(|t| t.read_cursor(CursorUnit::Line)),
             id::READ_WORD => self.with_active(|t| t.read_cursor(CursorUnit::Word)),
@@ -493,6 +581,7 @@ impl TermWindow {
                 settings::update(|s| s.indentation = choice);
                 self.announce(said);
             }
+            id::REMOTE_ACCESS => self.toggle_remote(),
             id::INTERRUPT => self.with_active(|t| t.interrupt()),
             id::SEND_ESCAPE => self.with_active(|t| t.send_escape()),
             id::SEND_SHIFT_TAB => self.with_active(|t| t.send_shift_tab()),
@@ -541,10 +630,31 @@ impl TermWindow {
         refresh_all_checks();
     }
 
+    /// Terminal > Remote Access: on or off, as set up in File > Settings > Remote.
+    fn toggle_remote(&self) {
+        settings::update(|s| s.remote.enabled = !s.remote.enabled);
+        let problem = crate::remote::configure();
+        let on = settings::get().remote.enabled;
+        match problem {
+            Some(problem) => self.announce(&problem),
+            None if on => {
+                // Says where to connect once it is listening.
+                self.announce("Remote access on");
+            }
+            None => self.announce("Remote access off"),
+        }
+    }
+
     /// File > Settings, and what changing them means for the windows.
     fn settings_dialog(&self) {
+        let remote_before = settings::get().remote;
         if let Some(changes) = settings_dialog::run(&self.frame) {
             let now = settings::get();
+            if now.remote != remote_before {
+                if let Some(problem) = crate::remote::configure() {
+                    self.announce(&problem);
+                }
+            }
             if changes.colors {
                 for window in windows() {
                     for tab in window.tabs.borrow().iter() {
@@ -615,6 +725,7 @@ impl TermWindow {
         let hwnd = self.hwnd;
         WINDOWS.with(|w| w.borrow_mut().retain(|x| x.hwnd != hwnd));
         if windows().is_empty() {
+            crate::tab::remove_paste_scripts();
             if let Some(app) = wxdragon::get_app_instance() {
                 app.exit_main_loop();
             }
@@ -858,7 +969,8 @@ fn review_window() -> Rc<Review> {
     web.on_loaded(|_| {
         if let Some(review) = current_review() {
             review.web.set_focus();
-            let page = review.web.run_script("document.title + ' | headings ' + document.querySelectorAll('h1,h2,h3,h4,h5,h6').length + ' | links ' + document.links.length");
+            review.web.run_script("focusLast()");
+            let page = review.web.run_script("document.title + ' | headings ' + document.querySelectorAll('h1,h2,h3,h4,h5,h6').length + ' | links ' + document.links.length + ' | focus ' + (document.activeElement ? document.activeElement.tagName + '#' + document.activeElement.id : 'none')");
             if selftest_log(&format!("loaded: {}", page.unwrap_or_else(|| "script failed".into()))) {
                 review.web.run_script("send('copy')");
             }
@@ -887,6 +999,7 @@ fn show_review(owner: isize, snapshot: &review::Snapshot) {
         keep_blank_lines: s.review_keep_blank_lines,
         show_line_numbers: s.review_show_line_numbers,
         max_lines: s.review_max_lines,
+        mark_sections: s.review_mark_sections,
     };
     let rendered = review::render(snapshot, &s.keywords, &options, &local_time());
     let window = review_window();
@@ -979,6 +1092,7 @@ pub fn review_selftest() {
             "warning: unused".into(),
         ],
         commands: std::collections::HashMap::from([(0, review::COMMAND_LEVEL)]),
+        sections: vec![review::Section { kind: review::SectionKind::Command, lines: 0..4, is_finished: true, exit_code: Some(1) }],
     };
     show_review(0, &snapshot);
     let review = review_window();

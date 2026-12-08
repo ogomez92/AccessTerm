@@ -37,6 +37,40 @@ pub const COLS: usize = 160;
 pub const ROWS: usize = 50;
 
 static PASTE_SEQUENCE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static NEXT_TAB_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Pasted text with every escape character taken out, so nothing in it can end a bracketed
+/// paste early and have the rest taken as typed keys (a "pastejacking" clipboard), or be read
+/// as a key of its own. ESC and its one-byte form, CSI.
+fn defang_paste(text: &str) -> String {
+    text.chars().filter(|&c| c != '\x1b' && c != '\u{9b}').collect()
+}
+
+/// The folder scripts made from pastes go in: a new one for each run of AccessTerm, with a
+/// name no one can guess beforehand, that only this user can open. None if it cannot be made.
+fn paste_folder() -> Option<&'static std::path::Path> {
+    static FOLDER: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    FOLDER
+        .get_or_init(|| {
+            for _ in 0..5 {
+                let dir = std::env::temp_dir().join(format!("AccessTerm-{}", &crate::remote::auth::random_token()[..16]));
+                // create_dir, not create_dir_all: a folder someone else made first is not used.
+                if std::fs::create_dir(&dir).is_ok() {
+                    crate::acl::restrict_to_owner(&dir);
+                    return Some(dir);
+                }
+            }
+            None
+        })
+        .as_deref()
+}
+
+/// Deletes the scripts made from pastes, when AccessTerm closes.
+pub fn remove_paste_scripts() {
+    if let Some(dir) = paste_folder() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
 
 enum Scheduled {
     Send(Vec<u8>),
@@ -69,6 +103,8 @@ pub struct Tab {
     pending_echo: Option<String>,
     completion_in_flight: Option<String>,
     completion_deadline: Option<Instant>,
+    /// The completion in flight was asked for by a browser: its answer goes there.
+    completion_remote: bool,
     live_text: String,
     announced_live_text: String,
     /// The title the program set, or the shell's name.
@@ -99,6 +135,24 @@ pub struct Tab {
     pending_command: Option<(String, Instant)>,
     /// The folder the shell was started in.
     start_dir: std::path::PathBuf,
+    /// Digits sent straight to a program that reads single keys, since the command line was
+    /// last empty: Backspace on the empty command line takes them back.
+    sent_ahead: String,
+    /// Never reused, for remote access to tell terminals apart.
+    pub id: u64,
+    /// A browser is watching this terminal: what would be spoken is kept for it, in
+    /// `remote_speech`, whether or not this is the terminal in front.
+    pub remote_watched: bool,
+    pub remote_speech: Vec<String>,
+    /// The answer to a browser's completion, to send it (see remote::sync).
+    pub remote_completed: Option<serde_json::Value>,
+    /// Goes up whenever the transcript or screen changes, so remote access looks only then.
+    pub remote_generation: u64,
+    /// How many lines have been trimmed off the front, ever: line numbers sent to a browser
+    /// count from the first line there ever was.
+    pub lines_trimmed: u64,
+    /// Goes up when the transcript is cleared: a browser starts over.
+    pub transcript_epoch: u64,
 }
 
 fn is_blank(s: &str) -> bool {
@@ -230,6 +284,7 @@ impl Tab {
             pending_echo: None,
             completion_in_flight: None,
             completion_deadline: None,
+            completion_remote: false,
             live_text: String::new(),
             announced_live_text: String::new(),
             title: command.display_name.clone(),
@@ -251,6 +306,14 @@ impl Tab {
             selection_due: None,
             pending_command: launch.command.clone().filter(|c| !c.trim().is_empty()).map(|c| (c, Instant::now())),
             start_dir: start_dir.clone(),
+            sent_ahead: String::new(),
+            id: NEXT_TAB_ID.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
+            remote_watched: false,
+            remote_speech: Vec::new(),
+            remote_completed: None,
+            remote_generation: 0,
+            lines_trimmed: 0,
+            transcript_epoch: 0,
         }));
 
         Self::bind_events(&tab);
@@ -479,6 +542,9 @@ impl Tab {
         if self.completion_deadline.is_some_and(|d| d <= now) {
             self.completion_deadline = None;
             self.completion_in_flight = None;
+            if std::mem::take(&mut self.completion_remote) {
+                self.remote_completed = Some(serde_json::json!({ "kind": "timeout" }));
+            }
         }
         self.run_pending_command(now);
         self.flush_outbox();
@@ -532,7 +598,7 @@ impl Tab {
         if !body.is_empty() {
             let multi = body.contains('\n') || body.contains('\r');
             if self.session.bracketed_paste_mode() && multi {
-                self.session.send(format!("\x1b[200~{body}\x1b[201~").as_bytes());
+                self.session.send(format!("\x1b[200~{}\x1b[201~", defang_paste(body)).as_bytes());
             } else {
                 self.session.send(body.as_bytes());
             }
@@ -565,7 +631,14 @@ impl Tab {
         let text = self.input.get_value();
         self.vi.reset();
         self.set_input("", 0);
-        let typed = trim_ws(&text).to_string();
+        self.submit_text(&text);
+    }
+
+    /// Sends a line as the command line's Enter does: from the command line, or from a
+    /// browser (remote access).
+    fn submit_text(&mut self, text: &str) {
+        self.sent_ahead.clear();
+        let typed = trim_ws(text).to_string();
         if !typed.is_empty() && !self.session.program_is_running() && self.history.last() != Some(&typed) {
             self.history.push(typed.clone());
         }
@@ -577,7 +650,36 @@ impl Tab {
             self.reask_armed = false;
         }
         self.pending_echo = if typed.is_empty() { None } else { Some(typed) };
-        self.send_text(&text);
+        self.send_text(text);
+    }
+
+    /// Whether a program is running: at PowerShell, one the markers say is running; at the
+    /// Command Prompt, which has no markers, whatever is reading keys (the prompt itself
+    /// reads lines).
+    pub fn program_running(&self) -> bool {
+        if self.session.has_command_markers() { self.session.program_is_running() } else { self.shell_kind == ShellKind::Cmd }
+    }
+
+    /// Whether the program running reads single keys rather than lines -- a "press 1 to 5"
+    /// menu, `choice`, Claude Code -- so a key it is waiting for should not wait for Enter.
+    /// Not while a full-screen program has the screen: every key goes to it already.
+    pub fn wants_keys(&self) -> bool {
+        if self.exited || self.screen_lines.is_some() || !self.program_running() {
+            return false;
+        }
+        let Some(pty) = &self.pty else { return false };
+        crate::console_mode::input_mode(pty.pid) == Some(crate::console_mode::InputMode::Keys)
+    }
+
+    /// A digit typed on an empty command line goes straight to a program reading single keys,
+    /// which would otherwise wait for an Enter it never asked for.
+    fn send_ahead(&mut self, ch: char) -> bool {
+        if !ch.is_ascii_digit() || !self.input.get_value().is_empty() || !settings::get().direct_number_keys || !self.wants_keys() {
+            return false;
+        }
+        self.sent_ahead.push(ch);
+        self.send_bytes(&[ch as u8]);
+        true
     }
 
     /// Sets the command line's text and caret without raising a change event of our own.
@@ -672,7 +774,17 @@ impl Tab {
                 self.submit();
                 true
             }
+            WXK_BACK if !ctrl && !alt && !self.sent_ahead.is_empty() && self.input.get_value().is_empty() && self.wants_keys() => {
+                // Takes back a digit that went straight to the program, and says so: the empty
+                // command line has nothing of its own to say.
+                if let Some(digit) = self.sent_ahead.pop() {
+                    self.send_bytes(&[0x7f]);
+                    self.announcer.announce_now(&format!("{digit} taken back"), Priority::High);
+                }
+                true
+            }
             WXK_ESCAPE => {
+                self.sent_ahead.clear();
                 self.send_to_shell(&[0x1b]);
                 true
             }
@@ -713,6 +825,9 @@ impl Tab {
         // Enter, Escape and Tab are acted on as keys. Should their characters arrive anyway,
         // a single-line edit field answers each with the system beep: they stop here.
         if matches!(code, 0x0d | 0x0a | 0x1b | 0x09) {
+            return true;
+        }
+        if !ctrl && !alt && char::from_u32(code as u32).is_some_and(|ch| self.send_ahead(ch)) {
             return true;
         }
         if !(self.vi_active() && self.vi.mode == ViMode::Normal) {
@@ -859,14 +974,45 @@ impl Tab {
         self.send_bytes(&bytes);
         self.completion_in_flight = Some(text);
         self.completion_deadline = Some(Instant::now() + Duration::from_secs(2));
+        self.completion_remote = false;
+    }
+
+    /// Tab from a browser's command line. At PowerShell's prompt the shell completes the
+    /// browser's line and it goes back there, as `complete` does for the command line here.
+    /// Anywhere else the line and a Tab go to the shell, which completes it on its own line,
+    /// and the browser is told its line is there now.
+    /// `cursor` counts UTF-16 units, as the browser's does.
+    fn remote_complete(&mut self, text: &str, cursor: usize) {
+        let length = text.chars().count();
+        let after = length - char_index(text, cursor);
+        let mut bytes = text.replace("\r\n", " ").replace(['\r', '\n'], " ").into_bytes();
+        for _ in 0..after {
+            bytes.extend_from_slice(b"\x1b[D");
+        }
+        bytes.push(0x09);
+        if self.local_history() && self.shell_kind == ShellKind::PowerShell {
+            self.send_bytes(&bytes);
+            self.completion_in_flight = Some(text.to_string());
+            self.completion_deadline = Some(Instant::now() + Duration::from_secs(2));
+            self.completion_remote = true;
+        } else {
+            if !text.is_empty() {
+                self.last_command_offset = Some(self.session.transcript.length);
+            }
+            self.send_bytes(&bytes);
+            self.remote_completed = Some(serde_json::json!({ "kind": "shell" }));
+        }
     }
 
     fn did_complete_line(&mut self, buffer: &str, cursor: usize, candidates: &[String]) {
         let sent = self.completion_in_flight.take();
         self.completion_deadline = None;
+        let remote = std::mem::take(&mut self.completion_remote);
         let caret = char_index(buffer, cursor);
-        self.set_input(buffer, caret);
-        self.input.set_focus();
+        if !remote {
+            self.set_input(buffer, caret);
+            self.input.set_focus();
+        }
         let mut said = if sent.as_deref() == Some(buffer) {
             "No unique completion.".to_string()
         } else {
@@ -880,7 +1026,9 @@ impl Tab {
             }
         }
         let said = trim_ws(&said).to_string();
-        if !said.is_empty() {
+        if remote {
+            self.remote_completed = Some(serde_json::json!({ "kind": "line", "buffer": buffer, "cursor": cursor, "said": said }));
+        } else if !said.is_empty() {
             self.announcer.announce_now(&said, Priority::High);
         }
     }
@@ -907,8 +1055,29 @@ impl Tab {
         }
         let ended = if normalized.ends_with('\n') { normalized.clone() } else { format!("{normalized}\n") };
         let count = ended.matches('\n').count();
+        if self.shell_kind == ShellKind::Other {
+            // A shell AccessTerm knows nothing about gets the paste as a paste.
+            self.send_to_shell(&[]);
+            let body = if self.session.bracketed_paste_mode() { format!("\x1b[200~{}\x1b[201~", defang_paste(&ended)) } else { ended.clone() };
+            self.send_bytes(body.as_bytes());
+            self.announcer.announce_now(&format!("Pasted {count} lines to the shell"), Priority::High);
+            return;
+        }
+        let Some(command) = self.save_as_script(&ended) else {
+            self.announcer.announce_now("Paste failed: could not save it as a script", Priority::High);
+            return;
+        };
+        let length = command.chars().count();
+        self.set_input(&command, length);
+        self.announcer
+            .announce_now(&format!("Pasted {count} lines as a script; Enter runs it"), Priority::High);
+    }
+
+    /// Saves lines (ending in a line break) as a script for the shell, and gives the command
+    /// that runs it. None for a shell AccessTerm does not know, or when it cannot be saved.
+    fn save_as_script(&self, ended: &str) -> Option<String> {
         let sequence = PASTE_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-        let dir = std::env::temp_dir().join(format!("AccessTerm-{}", std::process::id()));
+        let dir = paste_folder()?;
         let (file, command) = match self.shell_kind {
             ShellKind::PowerShell => {
                 let file = dir.join(format!("paste-{sequence}.ps1"));
@@ -920,43 +1089,27 @@ impl Tab {
                 let command = format!("call \"{}\"", file.to_string_lossy());
                 (file, command)
             }
-            ShellKind::Other => {
-                // A shell AccessTerm knows nothing about gets the paste as a paste.
-                self.send_to_shell(&[]);
-                let body = if self.session.bracketed_paste_mode() { format!("\x1b[200~{ended}\x1b[201~") } else { ended.clone() };
-                self.send_bytes(body.as_bytes());
-                self.announcer.announce_now(&format!("Pasted {count} lines to the shell"), Priority::High);
-                return;
-            }
+            ShellKind::Other => return None,
         };
-        let contents = if self.shell_kind == ShellKind::Cmd { ended.replace('\n', "\r\n") } else { ended };
-        let written = std::fs::create_dir_all(&dir).and_then(|_| {
-            let mut bytes = Vec::new();
-            if self.shell_kind == ShellKind::PowerShell {
-                bytes.extend_from_slice("\u{FEFF}".as_bytes());
-            }
-            bytes.extend_from_slice(contents.as_bytes());
-            std::fs::write(&file, bytes)
-        });
-        if written.is_err() {
-            self.announcer.announce_now("Paste failed: could not save it as a script", Priority::High);
-            return;
+        let contents = if self.shell_kind == ShellKind::Cmd { ended.replace('\n', "\r\n") } else { ended.to_string() };
+        let mut bytes = Vec::new();
+        if self.shell_kind == ShellKind::PowerShell {
+            bytes.extend_from_slice("\u{FEFF}".as_bytes());
         }
-        let length = command.chars().count();
-        self.set_input(&command, length);
-        self.announcer
-            .announce_now(&format!("Pasted {count} lines as a script; Enter runs it"), Priority::High);
+        bytes.extend_from_slice(contents.as_bytes());
+        // A new file only: never one already there.
+        let written = std::fs::OpenOptions::new().write(true).create_new(true).open(&file).and_then(|mut f| {
+            use std::io::Write;
+            f.write_all(&bytes)
+        });
+        written.ok().map(|_| command)
     }
 
     /// A paste while a program owns the screen goes straight to it, line breaks as carriage
     /// returns, marked as a paste when the program asked (vim does, so autoindent stays off).
     fn paste_to_program(&mut self, normalized: &str) {
-        let body = if self.session.bracketed_paste_mode() {
-            let inner = normalized.replace("\x1b[200~", "").replace("\x1b[201~", "").replace('\n', "\r");
-            format!("\x1b[200~{inner}\x1b[201~")
-        } else {
-            normalized.replace('\n', "\r")
-        };
+        let inner = defang_paste(normalized).replace('\n', "\r");
+        let body = if self.session.bracketed_paste_mode() { format!("\x1b[200~{inner}\x1b[201~") } else { inner };
         self.send_bytes(body.as_bytes());
     }
 
@@ -1035,8 +1188,10 @@ impl Tab {
             self.send_to_shell(&keys::encode_char(ch, false, false));
         } else {
             self.input.set_focus();
-            self.input.set_insertion_point_end();
-            self.input.write_text(&ch.to_string());
+            if !self.send_ahead(ch) {
+                self.input.set_insertion_point_end();
+                self.input.write_text(&ch.to_string());
+            }
         }
         true
     }
@@ -1201,6 +1356,40 @@ impl Tab {
         self.land_on(&block);
     }
 
+    /// Alt+Shift+Up and Down: inside a Claude Code session, the line before or after the
+    /// caret that starts a message (a question, a reply, a tool, ...), spoken by itself. From
+    /// the middle of a message, back goes to its start first.
+    pub fn step_message(&mut self, delta: i32) {
+        if self.screen_lines.is_some() {
+            self.announcer.announce_now("Not available while a full-screen program is running", Priority::High);
+            return;
+        }
+        let blocks = self.navigable_blocks();
+        let line = self.caret_line();
+        let Some(block) = Self::block_index(line, &blocks).map(|i| &blocks[i]).filter(|b| !b.turns.is_empty()) else {
+            self.announcer.announce_now("Not in a Claude Code session", Priority::High);
+            return;
+        };
+        let lines = &self.session.transcript.lines;
+        let range = block.all_lines();
+        let end = range.end.min(lines.len());
+        let target = if delta > 0 {
+            (line + 1..end).find(|&l| starts_message(&lines[l]))
+        } else {
+            (range.start..line.min(end)).rev().find(|&l| starts_message(&lines[l]))
+        };
+        match target {
+            Some(target) => {
+                let offset = self.session.transcript.offset_of_line(target);
+                self.land_caret(offset, None);
+            }
+            None => {
+                let message = if delta < 0 { "No previous message" } else { "No next message" };
+                self.announcer.announce_now(message, Priority::High);
+            }
+        }
+    }
+
     pub fn copy_block_output(&mut self) {
         if self.screen_lines.is_some() {
             self.announcer.announce_now("Not available while a full-screen program is running", Priority::High);
@@ -1240,6 +1429,7 @@ impl Tab {
     }
 
     fn append_external(&mut self, lines: &[String]) {
+        self.remote_generation += 1;
         self.session.append_external(lines);
         self.mirror_appended(lines, &[]);
     }
@@ -1288,13 +1478,17 @@ impl Tab {
             !((!already_spoken.is_empty() && text == already_spoken) || self.is_answered(text))
         });
         self.drop_echo(&mut lines, update);
-        if !self.is_key_window() {
+        let key_window = self.is_key_window();
+        if !key_window && !self.remote_watched {
             return;
         }
         // The current line is often the last line just printed: said once, not twice.
         let extra: Vec<String> = extra.into_iter().filter(|e| !lines.iter().any(|l| trim_ws(l) == trim_ws(e))).collect();
         let all: Vec<String> = lines.into_iter().chain(extra).map(|l| prompt_default_spoken(&l)).collect();
-        self.announcer.enqueue(all);
+        self.tell_remote(&all);
+        if key_window {
+            self.announcer.enqueue(all);
+        }
     }
 
     /// Whether this is the question the user answered last, as the screen shows it now:
@@ -1398,7 +1592,22 @@ impl Tab {
         }
     }
 
+    /// What a browser watching this terminal should hear (remote access).
+    fn tell_remote(&mut self, lines: &[String]) {
+        if !self.remote_watched {
+            return;
+        }
+        let add_periods = settings::get().add_periods;
+        for line in lines {
+            let text = trim_ws(line);
+            if !text.is_empty() && self.remote_speech.len() < 500 {
+                self.remote_speech.push(if add_periods { crate::announcer::with_period(text) } else { text.to_string() });
+            }
+        }
+    }
+
     fn did_update(&mut self, update: TerminalUpdate) {
+        self.remote_generation += 1;
         let key_window = self.is_key_window();
         if let Some(screen) = update.alternate_screen.clone() {
             let previous = self.screen_lines.replace(screen.clone());
@@ -1415,11 +1624,12 @@ impl Tab {
             match previous {
                 None => {
                     self.set_passthrough(true);
+                    self.tell_remote(&["Full-screen program started".to_string()]);
                     if key_window {
                         self.announcer.announce_now("Full-screen program started", Priority::High);
                     }
                 }
-                Some(previous) if key_window => {
+                Some(previous) if key_window || self.remote_watched => {
                     let s = settings::get();
                     let mut narration: Option<Vec<String>> = None;
                     if s.track_cursor {
@@ -1428,7 +1638,7 @@ impl Tab {
                             self.narrator.indentation = s.indentation;
                             self.narrator.repeat_threshold = s.repeat_threshold;
                             narration = self.narrator.narrate(frame);
-                            if s.indentation == Indentation::Tones {
+                            if s.indentation == Indentation::Tones && key_window {
                                 if let Some(tone) = self.narrator.last_tone {
                                     tone::play(tone);
                                 }
@@ -1438,7 +1648,10 @@ impl Tab {
                     match narration {
                         Some(narration) => {
                             if !narration.is_empty() {
-                                self.announcer.announce_now(&narration.join("\n"), Priority::High);
+                                self.tell_remote(&[narration.join(" ")]);
+                                if key_window {
+                                    self.announcer.announce_now(&narration.join("\n"), Priority::High);
+                                }
                             }
                         }
                         None => {
@@ -1451,7 +1664,10 @@ impl Tab {
                                     }
                                 }
                             }
-                            self.announcer.enqueue(changed);
+                            self.tell_remote(&changed);
+                            if key_window {
+                                self.announcer.enqueue(changed);
+                            }
                         }
                     }
                 }
@@ -1478,6 +1694,7 @@ impl Tab {
             // Redraw the colours too: the screen replaced them.
             self.move_caret(length);
             self.rich.scroll_to_end();
+            self.tell_remote(&["Returned to transcript".to_string()]);
             if key_window {
                 self.announcer.announce_now("Returned to transcript", Priority::High);
             }
@@ -1499,6 +1716,8 @@ impl Tab {
         let selected = self.take_selection(&update);
         let extra: Vec<String> = match &selected {
             Some(item) => {
+                let item_line = item.clone();
+                self.tell_remote(&[item_line]);
                 if key_window {
                     // Interrupts: what the last arrow press selected is stale now.
                     self.announcer.discard_pending();
@@ -1522,13 +1741,12 @@ impl Tab {
         }
     }
 
-    /// Takes the oldest lines out so the transcript is back under `limit` characters, with
-    /// room to grow: down to three quarters of it, so it is not trimmed again at every line.
-    /// The newest lines, where the caret usually is, stay as they were.
+    /// Takes out only as many of the oldest lines as it takes to bring the transcript back
+    /// under `limit` characters, so as much as the limit allows is always kept. The newest
+    /// lines, where the caret usually is, stay as they were.
     fn trim_transcript(&mut self, limit: usize) {
         let transcript = &self.session.transcript;
-        let target = limit / 4 * 3;
-        let cut_at = transcript.length.saturating_sub(target);
+        let cut_at = transcript.length.saturating_sub(limit);
         let first = transcript.offsets.partition_point(|&offset| offset < cut_at).min(transcript.count().saturating_sub(1));
         let follow = self.should_follow_output();
         let removed = self.session.trim_front(first);
@@ -1536,6 +1754,8 @@ impl Tab {
             return;
         }
         self.news.forget_before(first);
+        self.lines_trimmed += first as u64;
+        self.remote_generation += 1;
         self.last_command_offset = self.last_command_offset.and_then(|o| o.checked_sub(removed));
         if self.screen_lines.is_none() {
             self.rich.replace(0, removed, "", &[], follow);
@@ -1544,6 +1764,8 @@ impl Tab {
 
     /// Empties the transcript, leaving `note` as its only line.
     fn clear_transcript(&mut self, note: &str) {
+        self.transcript_epoch += 1;
+        self.remote_generation += 1;
         self.session.clear_transcript();
         self.news = LineNews::default();
         self.last_command_offset = None;
@@ -1568,8 +1790,8 @@ impl Tab {
         let level = |l: u8| (l >= crate::review::MIN_LEVEL).then(|| l.min(crate::review::MAX_LEVEL));
         let (command_level, turn_level) = (level(s.review_command_level), level(s.review_turn_level));
         let mut commands = std::collections::HashMap::new();
-        let lines = match &self.screen_lines {
-            Some(screen) => screen.clone(),
+        let (lines, sections) = match &self.screen_lines {
+            Some(screen) => (screen.clone(), vec![]),
             None => {
                 for block in self.navigable_blocks() {
                     if let Some(level) = command_level {
@@ -1581,10 +1803,29 @@ impl Tab {
                         }
                     }
                 }
-                self.session.transcript.lines.clone()
+                (self.session.transcript.lines.clone(), self.sections())
             }
         };
-        crate::review::Snapshot { source: self.title.clone(), lines, commands }
+        crate::review::Snapshot { source: self.title.clone(), lines, commands, sections }
+    }
+
+    /// Where each command, and each turn inside one, starts and ends, in transcript lines,
+    /// oldest first: the regions of the output review and of the remote page.
+    pub fn sections(&self) -> Vec<crate::review::Section> {
+        use crate::review::{Section, SectionKind};
+        let count = self.session.transcript.count();
+        let section = |kind, block: &CommandBlock| {
+            let lines = block.all_lines();
+            // A turn that never said it finished is over once the next one begins.
+            let is_finished = block.is_finished || lines.end < count;
+            Section { kind, lines, is_finished, exit_code: block.exit_code }
+        };
+        let mut sections = Vec::new();
+        for block in self.navigable_blocks() {
+            sections.push(section(SectionKind::Command, &block));
+            sections.extend(block.turns.iter().map(|turn| section(SectionKind::Turn, turn)));
+        }
+        sections
     }
 
     /// Alt+1 to Alt+0: the nth line from the end that has words in it. Blank lines and
@@ -1618,6 +1859,7 @@ impl Tab {
             return;
         }
         let detail = if self.live_text.is_empty() || full_screen { String::new() } else { format!(" {}", self.live_text) };
+        self.tell_remote(&[format!("Attention.{detail}")]);
         if key {
             self.announcer.announce_now(&format!("Attention.{detail}"), Priority::High);
         } else {
@@ -1643,6 +1885,7 @@ impl Tab {
             self.rich.set_all(&text, length);
         }
         self.append_external(&[message.clone()]);
+        self.tell_remote(&[message.clone()]);
         self.input.enable(false);
         if self.is_key_window() {
             self.announcer.announce_now(&format!("{message}. Ctrl+Shift+W closes this tab."), Priority::High);
@@ -1800,6 +2043,128 @@ impl Tab {
         }
         self.announcer.announce_now(&format!("{text} not found"), Priority::High);
     }
+
+    // -- Remote access --------------------------------------------------------------------
+
+    /// The screen of the full-screen program that has it, if one does.
+    pub fn screen(&self) -> Option<&Vec<String>> {
+        self.screen_lines.as_ref()
+    }
+
+    /// The transcript lines that hold a command, or a turn inside one: headings in a browser.
+    pub fn command_lines(&self) -> Vec<usize> {
+        let mut lines = Vec::new();
+        for block in self.navigable_blocks() {
+            lines.push(block.command_line());
+            lines.extend(block.turns.iter().map(CommandBlock::command_line));
+        }
+        lines.sort_unstable();
+        lines.dedup();
+        lines
+    }
+
+    /// What a browser asked this terminal to do.
+    pub fn remote_action(&mut self, action: crate::remote::Action) {
+        use crate::remote::Action;
+        if self.exited {
+            return;
+        }
+        match action {
+            Action::Line(text) => self.remote_line(&text),
+            Action::Complete { text, cursor } => self.remote_complete(&text, cursor),
+            Action::Text(text) => {
+                let text = text.replace("\r\n", "\r").replace('\n', "\r");
+                self.send_bytes(text.as_bytes());
+            }
+            Action::Paste(text) => {
+                let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+                self.paste_to_program(&normalized);
+            }
+            Action::Key(key) => {
+                if let Some(bytes) = self.remote_key_bytes(&key) {
+                    if !key.ctrl && !key.alt && matches!(key.key.as_str(), "Up" | "Down") {
+                        self.expect_selection();
+                    }
+                    self.send_bytes(&bytes);
+                }
+            }
+        }
+    }
+
+    /// A line typed in a browser, sent with Enter. Several lines at the shell's prompt are
+    /// saved as a script and the command that runs it is sent, as a paste on the command
+    /// line is; to a running program they go as a paste.
+    fn remote_line(&mut self, text: &str) {
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        let line = normalized.strip_suffix('\n').unwrap_or(&normalized);
+        if !line.contains('\n') {
+            if self.screen_lines.is_some() {
+                self.send_bytes(line.as_bytes());
+                self.after(Duration::from_millis(20), Scheduled::Send(b"\r".to_vec()));
+            } else {
+                self.submit_text(line);
+            }
+            return;
+        }
+        let ended = format!("{line}\n");
+        let at_prompt = !self.program_running() && self.screen_lines.is_none();
+        match at_prompt.then(|| self.save_as_script(&ended)).flatten() {
+            Some(command) => self.submit_text(&command),
+            None => {
+                self.paste_to_program(line);
+                self.after(Duration::from_millis(20), Scheduled::Send(b"\r".to_vec()));
+            }
+        }
+    }
+
+    /// The bytes for a key a browser sent, encoded as the program asked (application cursor
+    /// keys, say), the way the program input pane encodes them.
+    fn remote_key_bytes(&self, key: &crate::remote::RemoteKey) -> Option<Vec<u8>> {
+        let code = match key.key.as_str() {
+            "Up" => WXK_UP,
+            "Down" => WXK_DOWN,
+            "Left" => WXK_LEFT,
+            "Right" => WXK_RIGHT,
+            "Home" => WXK_HOME,
+            "End" => WXK_END,
+            "PageUp" => WXK_PAGEUP,
+            "PageDown" => WXK_PAGEDOWN,
+            "Insert" => WXK_INSERT,
+            "Delete" => WXK_DELETE,
+            "Enter" => WXK_RETURN,
+            "Backspace" => WXK_BACK,
+            "Tab" => WXK_TAB,
+            "Escape" => WXK_ESCAPE,
+            f if f.len() <= 3 && f.starts_with('F') && f[1..].parse::<i32>().is_ok_and(|n| (1..=12).contains(&n)) => {
+                WXK_F1 + f[1..].parse::<i32>().unwrap() - 1
+            }
+            _ => {
+                let mut chars = key.key.chars();
+                let ch = chars.next()?;
+                if chars.next().is_some() {
+                    return None;
+                }
+                if key.ctrl && !key.alt {
+                    // Ctrl with a letter or one of @ [ \ ] ^ _ is that control character.
+                    let upper = ch.to_ascii_uppercase();
+                    return match upper {
+                        '@'..='_' => Some(vec![upper as u8 - b'@']),
+                        ' ' | '2' => Some(vec![0]),
+                        '6' => Some(vec![0x1e]),
+                        '-' | '/' => Some(vec![0x1f]),
+                        '?' => Some(vec![0x7f]),
+                        _ => None,
+                    };
+                }
+                if key.ctrl && key.alt {
+                    let upper = ch.to_ascii_uppercase();
+                    return ('@'..='_').contains(&upper).then(|| vec![0x1b, upper as u8 - b'@']);
+                }
+                return Some(keys::encode_char(ch, key.alt, false));
+            }
+        };
+        keys::encode_special(code, key.shift, key.alt, key.ctrl, self.session.application_cursor_keys())
+    }
 }
 
 fn utf16_to_byte(text: &str, units: usize) -> usize {
@@ -1900,6 +2265,16 @@ fn completed_word(buffer: &str, cursor: usize) -> String {
     c[start..end].iter().collect()
 }
 
+
+/// The labels Claude Code's screen reader mode starts each message with.
+const MESSAGE_LABELS: [&str; 9] =
+    ["you:", "claude:", "thinking:", "tool error:", "tool:", "error:", "warning:", "permission required:", "cost:"];
+
+/// Whether a line starts one of Claude Code's messages.
+fn starts_message(line: &str) -> bool {
+    let line = line.trim_start();
+    MESSAGE_LABELS.iter().any(|label| line.get(..label.len()).is_some_and(|start| start.eq_ignore_ascii_case(label)))
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1907,6 +2282,16 @@ mod tests {
 
     fn edit(old: &str, text: &str) -> Edit {
         Edit { line: 0, location: 0, length: 0, text: text.into(), old: old.into() }
+    }
+
+    #[test]
+    fn claude_code_messages_start_with_their_label() {
+        for line in ["you: hello", "claude: Hi.", "  tool: Bash(ls)", "tool error: exit 1", "Permission Required: Bash", "Cost: $0.10"] {
+            assert!(starts_message(line), "{line}");
+        }
+        for line in ["", "a.txt", "the tool: none", "claude", "youth: no"] {
+            assert!(!starts_message(line), "{line}");
+        }
     }
 
     #[test]
@@ -1925,6 +2310,12 @@ mod tests {
         assert!(looks_like_question("Continue? [y/N] "));
         assert!(looks_like_question("Password:"));
         assert!(!looks_like_question("? for shortcuts"));
+    }
+
+    #[test]
+    fn pastes_cannot_escape_their_brackets() {
+        assert_eq!(defang_paste("a\x1b[20\x1b[201~1~\rrm -rf\u{9b}x"), "a[20[201~1~\rrm -rfx");
+        assert_eq!(defang_paste("plain\ntext"), "plain\ntext");
     }
 
     #[test]

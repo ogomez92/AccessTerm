@@ -54,12 +54,50 @@ pub struct Settings {
     pub review_command_level: u8,
     /// The heading level a turn inside a command (a Claude Code question) becomes; 0 for none.
     pub review_turn_level: u8,
+    /// In the output review, each command and turn is a region that says where it ends,
+    /// with a separator after it.
+    pub review_mark_sections: bool,
     /// Shortcuts changed from their defaults, by command name; empty for none.
     pub key_bindings: std::collections::BTreeMap<String, String>,
     /// Where new tabs and windows start.
     pub new_tab_folder: NewTabFolder,
     /// The folder for NewTabFolder::Custom.
     pub new_tab_custom_folder: String,
+    /// A digit typed on an empty command line goes straight to a program that reads single
+    /// keys (a "press 1 to 5" menu), instead of waiting for Enter.
+    pub direct_number_keys: bool,
+    /// Remote access: the terminals, from a browser on another computer or a phone.
+    pub remote: RemoteSettings,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+#[serde(default)]
+pub struct RemoteSettings {
+    pub enabled: bool,
+    pub username: String,
+    /// The password as a PBKDF2 hash (PHC string), never the password itself.
+    pub password_hash: String,
+    pub port: u16,
+    /// The network adapters, by name, it listens on. Nothing else can reach it.
+    pub interfaces: Vec<String>,
+    /// A certificate and key of your own (PEM), such as `tailscale cert` makes; empty for
+    /// the one AccessTerm makes for itself.
+    pub cert_file: String,
+    pub key_file: String,
+}
+
+impl Default for RemoteSettings {
+    fn default() -> Self {
+        RemoteSettings {
+            enabled: false,
+            username: String::new(),
+            password_hash: String::new(),
+            port: 7443,
+            interfaces: Vec::new(),
+            cert_file: String::new(),
+            key_file: String::new(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -90,7 +128,7 @@ impl Default for Settings {
             track_selection: true,
             speak_prompt: true,
             add_periods: true,
-            keywords: crate::review::default_keywords(),
+            keywords: Vec::new(),
             review_strip_drawing: true,
             review_keep_blank_lines: true,
             review_strip_timestamps: true,
@@ -98,9 +136,12 @@ impl Default for Settings {
             review_max_lines: 0,
             review_command_level: 1,
             review_turn_level: 1,
+            review_mark_sections: true,
             key_bindings: std::collections::BTreeMap::new(),
             new_tab_folder: NewTabFolder::Current,
             new_tab_custom_folder: String::new(),
+            direct_number_keys: true,
+            remote: RemoteSettings::default(),
         }
     }
 }
@@ -157,6 +198,14 @@ pub fn update(change: impl FnOnce(&mut Settings)) {
         change(&mut s);
         let _ = std::fs::create_dir_all(app_data_dir());
         if let Ok(json) = serde_json::to_string_pretty(&*s) {
+            // With remote access set up, the file holds the password's hash: only this user
+            // may read it, or change it to let someone else in.
+            if !s.remote.password_hash.is_empty() {
+                if !path().exists() {
+                    let _ = std::fs::write(path(), b"");
+                }
+                crate::acl::restrict_to_owner(&path());
+            }
             let _ = std::fs::write(path(), json);
         }
     });

@@ -1242,6 +1242,29 @@ mod tests {
         s.transcript.lines.clone()
     }
 
+    /// A long reply, wrapped over many rows and scrolling the screen many times over, is in
+    /// the transcript whole, however it arrives: in pieces, or all between two updates.
+    #[test]
+    fn long_output_is_never_cut() {
+        let expected: Vec<String> = (0..300)
+            .map(|i| match i % 4 {
+                0 => String::new(),
+                1 => format!("line {i} {}", "word ".repeat(90)).trim_end().to_string(),
+                _ => format!("line {i} short"),
+            })
+            .collect();
+        let bytes: Vec<u8> = expected.iter().flat_map(|l| format!("{l}\r\n").into_bytes()).collect();
+        for chunk in [7, 4096, bytes.len()] {
+            let mut s = Session::new(160, 50);
+            for piece in bytes.chunks(chunk) {
+                feed(&mut s, piece);
+            }
+            let got = lines(&s);
+            let missing: Vec<&String> = expected.iter().filter(|l| !l.is_empty() && !got.contains(l)).collect();
+            assert!(missing.is_empty(), "chunk {chunk}: {} of {} lines missing, first {:?}", missing.len(), expected.len(), missing.first());
+        }
+    }
+
     #[test]
     fn rows_become_lines_and_redraws_rewrite_them() {
         let mut s = Session::new(20, 5);

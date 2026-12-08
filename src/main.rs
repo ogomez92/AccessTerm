@@ -1,13 +1,16 @@
 //! AccessTerm for Windows: a terminal built for screen reader users.
 #![windows_subsystem = "windows"]
 
+mod acl;
 mod announcer;
 mod app;
+mod console_mode;
 mod keymap;
 mod keys;
 mod launch;
 mod narrator;
 mod pty;
+mod remote;
 mod replay;
 mod review;
 mod richedit;
@@ -16,6 +19,7 @@ mod session;
 mod settings;
 mod settings_dialog;
 mod shell;
+mod single_instance;
 mod sounds;
 mod speech;
 mod tab;
@@ -80,6 +84,19 @@ fn main() {
             std::process::exit(2);
         }
     };
+    // A copy already running takes this launch as a new tab: one AccessTerm, one remote
+    // access server.
+    if std::env::var_os("ACCESSTERM_NEW_INSTANCE").is_none() {
+        if let single_instance::Role::Forwarded = single_instance::claim(&launch) {
+            return;
+        }
+    }
+    // Control-C must reach the shells. A program started by one that ignores it (Git Bash
+    // does, and some launchers) inherits "ignore Control-C", and so would every shell started
+    // from here: clear it before any is.
+    unsafe {
+        windows_sys::Win32::System::Console::SetConsoleCtrlHandler(None, 0);
+    }
     let _ = wxdragon::main(move |_| {
         app::start(launch.clone());
     });

@@ -8,10 +8,15 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=vendor/nvda/nvdaControllerClient.dll");
 
-    // OUT_DIR is target/<profile>/build/<crate>-<hash>/out; the executable lives in
-    // target/<profile>.
+    // OUT_DIR is target/<profile>/build/<crate>-<hash>/out, or since cargo 1.9x
+    // target/<profile>/build/<crate>/<hash>/out; either way the executable lives in the
+    // parent of the `build` directory.
     let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
-    if let Some(profile_dir) = out.ancestors().nth(3) {
+    let profile_dir = out
+        .ancestors()
+        .find(|dir| dir.file_name().is_some_and(|name| name == "build"))
+        .and_then(|build| build.parent());
+    if let Some(profile_dir) = profile_dir {
         let source = std::path::Path::new("vendor/nvda/nvdaControllerClient.dll");
         if source.exists() {
             let _ = std::fs::copy(source, profile_dir.join("nvdaControllerClient.dll"));

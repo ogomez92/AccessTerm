@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="referrer" content="same-origin">
+<title>AccessTerm remote</title>
+<link rel="stylesheet" href="/style.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#command">Skip to the command line</a>
+<header>
+  <h1>AccessTerm remote</h1>
+  <p id="connection" role="status">Connecting.</p>
+  <form method="post" action="/logout"><button type="submit">Sign out</button></form>
+</header>
+<div class="layout">
+  <nav aria-labelledby="terminals-heading">
+    <h2 id="terminals-heading">Terminals</h2>
+    <ul id="tabs"></ul>
+    <button type="button" id="new-tab">New tab</button>
+  </nav>
+  <main aria-labelledby="terminal-heading">
+    <h2 id="terminal-heading" tabindex="-1">No terminal chosen</h2>
+    <p id="terminal-state"></p>
+    <div id="transcript" class="output" role="region" aria-label="Output" tabindex="-1"></div>
+    <div id="screen" class="output" role="region" aria-label="Screen of the full-screen program" tabindex="-1" hidden></div>
+    <form id="command-form" autocomplete="off">
+      <div class="grow">
+        <label for="command" id="command-label">Command line</label>
+        <textarea id="command" rows="2" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="send" aria-describedby="command-hint terminal-state"></textarea>
+      </div>
+      <button type="button" id="complete">Complete</button>
+      <button type="submit" id="send">Send</button>
+    </form>
+    <p id="command-hint" class="hint">Enter sends, Shift+Enter starts a new line. Control+C, Control+D, Control+L and the arrows go to the program. For Escape press Control+[ (a screen reader may keep the Escape key), or use the Keys toolbar. Complete completes the command line, as Tab does in a terminal. Alt+1 to Alt+0 read the last line, the 2nd from the end, up to the 10th. Alt+End goes to the last line.</p>
+    <div class="options">
+      <label><input type="checkbox" id="direct"> Send each key as it is typed</label>
+      <label><input type="checkbox" id="speak" checked> Speak new output</label>
+    </div>
+    <div id="keys" role="toolbar" aria-label="Keys" aria-controls="command">
+      <button type="button" data-modifier="ctrl" aria-pressed="false">Ctrl</button>
+      <button type="button" data-modifier="alt" aria-pressed="false">Alt</button>
+      <button type="button" data-key="Escape">Escape</button>
+      <button type="button" data-key="Tab">Tab</button>
+      <button type="button" data-key="Tab" data-shift="1">Shift+Tab</button>
+      <button type="button" data-key="c" data-ctrl="1">Ctrl+C</button>
+      <button type="button" data-key="d" data-ctrl="1">Ctrl+D</button>
+      <button type="button" data-key="z" data-ctrl="1">Ctrl+Z</button>
+      <button type="button" data-key="l" data-ctrl="1">Ctrl+L</button>
+      <button type="button" data-key="r" data-ctrl="1">Ctrl+R</button>
+      <button type="button" data-key="Enter">Enter</button>
+      <button type="button" data-key="Backspace">Backspace</button>
+      <button type="button" data-key="Delete">Delete</button>
+      <button type="button" data-key="Up">Up</button>
+      <button type="button" data-key="Down">Down</button>
+      <button type="button" data-key="Left">Left</button>
+      <button type="button" data-key="Right">Right</button>
+      <button type="button" data-key="Home">Home</button>
+      <button type="button" data-key="End">End</button>
+      <button type="button" data-key="PageUp">Page Up</button>
+      <button type="button" data-key="PageDown">Page Down</button>
+      <button type="button" data-key="y">y</button>
+      <button type="button" data-key="n">n</button>
+      <button type="button" data-key="q">q</button>
+      <button type="button" data-key=" ">Space</button>
+    </div>
+    <div id="speech" class="sr-only" aria-live="polite" aria-atomic="false"></div>
+    <div id="speech-urgent" class="sr-only" aria-live="assertive" aria-atomic="false"></div>
+  </main>
+</div>
+</body>
+</html>

@@ -5,6 +5,10 @@
 //! list (NVDA+F7) lists them all, and Ctrl+F, say all and the rest of browse mode work over the
 //! whole output.
 //!
+//! Each command, and each turn inside one, is also a section of the page: a named region
+//! (announced as it is entered and left, and reached with the landmark keys) that ends with a
+//! line saying so ("End of turn 2.") and a separator.
+//!
 //! The page is built from escaped text only: the one kind of markup that comes from the output
 //! itself is a link, made from a web or email address in it.
 
@@ -60,6 +64,7 @@ impl Default for Keyword {
 }
 
 impl Keyword {
+    #[allow(dead_code)] // used by the tests
     pub fn new(pattern: &str, match_type: MatchType, level: u8) -> Keyword {
         Keyword { pattern: pattern.to_string(), match_type, level: level.clamp(MIN_LEVEL, MAX_LEVEL), enabled: true }
     }
@@ -97,15 +102,6 @@ fn wildcard_source(pattern: &str) -> String {
         }
     }
     out
-}
-
-/// The keywords offered the first time: the words that most often mark a line worth finding.
-pub fn default_keywords() -> Vec<Keyword> {
-    vec![
-        Keyword::new("error", MatchType::Anywhere, 2),
-        Keyword::new("failed", MatchType::Anywhere, 2),
-        Keyword::new("warning", MatchType::Anywhere, 3),
-    ]
 }
 
 // -- Importing and exporting ------------------------------------------------------------------
@@ -376,7 +372,27 @@ pub struct Snapshot {
     pub lines: Vec<String>,
     /// Line index to heading level, for commands and turns.
     pub commands: HashMap<usize, u8>,
+    /// Where each command, and each turn inside one, starts and ends, oldest first.
+    pub sections: Vec<Section>,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SectionKind {
+    Command,
+    /// A turn of a conversation inside a command: a Claude Code question and its answer.
+    Turn,
+}
+
+/// A command or a turn, in transcript lines.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Section {
+    pub kind: SectionKind,
+    pub lines: std::ops::Range<usize>,
+    /// Over: it finished, or what came after it has begun. Until then its end is not known.
+    pub is_finished: bool,
+    pub exit_code: Option<i32>,
+}
+
 
 pub struct Rendered {
     pub html: String,
@@ -395,19 +411,69 @@ pub struct Options {
     pub show_line_numbers: bool,
     /// Keep only this many lines, the most recent; 0 for all.
     pub max_lines: usize,
+    /// Make each command and turn a region that says where it ends, with a separator after it.
+    pub mark_sections: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { strip_drawing: true, strip_timestamps: true, keep_blank_lines: true, show_line_numbers: false, max_lines: 0 }
+        Options {
+            strip_drawing: true,
+            strip_timestamps: true,
+            keep_blank_lines: true,
+            show_line_numbers: false,
+            max_lines: 0,
+            mark_sections: true,
+        }
+    }
+}
+
+/// Each section's number: commands counted from the first, turns from the first of their
+/// command.
+pub fn section_numbers(sections: &[Section]) -> Vec<usize> {
+    let (mut commands, mut turns) = (0, 0);
+    sections
+        .iter()
+        .map(|section| match section.kind {
+            SectionKind::Command => {
+                commands += 1;
+                turns = 0;
+                commands
+            }
+            SectionKind::Turn => {
+                turns += 1;
+                turns
+            }
+        })
+        .collect()
+}
+
+/// What the page says where a section ends.
+pub fn end_of(section: &Section, number: usize) -> String {
+    match (section.kind, section.is_finished) {
+        (SectionKind::Turn, true) => format!("End of turn {number}."),
+        (SectionKind::Turn, false) => format!("Turn {number} has not finished."),
+        (SectionKind::Command, false) => format!("Command {number} is still running."),
+        (SectionKind::Command, true) => match section.exit_code {
+            Some(code) if code != 0 => format!("End of command {number}, exit code {code}."),
+            _ => format!("End of command {number}."),
+        },
+    }
+}
+
+/// The name of a section's region: "Command 3", "Turn 2".
+pub fn name_of(section: &Section, number: usize) -> String {
+    match section.kind {
+        SectionKind::Command => format!("Command {number}"),
+        SectionKind::Turn => format!("Turn {number}"),
     }
 }
 
 /// The lines as the page shows them, after Termview's order: drawing and timestamps out (a
 /// line that was nothing else goes), blank lines at either end trimmed, blank lines dropped if
 /// not wanted, and the oldest dropped past the limit. Each with its command heading level.
-fn clean(snapshot: &Snapshot, options: &Options) -> (Vec<(String, Option<u8>)>, bool) {
-    let mut lines: Vec<(String, Option<u8>)> = Vec::with_capacity(snapshot.lines.len());
+fn clean(snapshot: &Snapshot, options: &Options) -> (Vec<(usize, String, Option<u8>)>, bool) {
+    let mut lines: Vec<(usize, String, Option<u8>)> = Vec::with_capacity(snapshot.lines.len());
     for (index, raw) in snapshot.lines.iter().enumerate() {
         let command = snapshot.commands.get(&index).copied();
         let mut line = raw.trim_end().to_string();
@@ -422,16 +488,16 @@ fn clean(snapshot: &Snapshot, options: &Options) -> (Vec<(String, Option<u8>)>, 
                 continue;
             }
         }
-        lines.push((line, command));
+        lines.push((index, line, command));
     }
-    while lines.first().is_some_and(|(l, _)| l.trim().is_empty()) {
+    while lines.first().is_some_and(|(_, l, _)| l.trim().is_empty()) {
         lines.remove(0);
     }
-    while lines.last().is_some_and(|(l, _)| l.trim().is_empty()) {
+    while lines.last().is_some_and(|(_, l, _)| l.trim().is_empty()) {
         lines.pop();
     }
     if !options.keep_blank_lines {
-        lines.retain(|(l, _)| !l.trim().is_empty());
+        lines.retain(|(_, l, _)| !l.trim().is_empty());
     }
     let truncated = options.max_lines > 0 && lines.len() > options.max_lines;
     if truncated {
@@ -448,6 +514,8 @@ pub fn render(snapshot: &Snapshot, keywords: &[Keyword], options: &Options, take
     let mut text = String::new();
     let mut pending: Vec<String> = Vec::new();
     let mut headings = 0;
+    // The last line with anything on it is where the page starts reading: it gets focus.
+    let last = lines.iter().rposition(|(_, l, _)| !l.trim().is_empty());
 
     fn flush(body: &mut String, pending: &mut Vec<String>) {
         if pending.is_empty() {
@@ -461,7 +529,54 @@ pub fn render(snapshot: &Snapshot, keywords: &[Keyword], options: &Options, take
         pending.clear();
     }
 
-    for (number, (line, command)) in lines.iter().enumerate() {
+    // Each section's number: commands counted from the first, turns from the first of their
+    // command.
+    let numbers = section_numbers(&snapshot.sections);
+    // The sections open at this point of the page, outermost first, by index.
+    let mut open: Vec<usize> = Vec::new();
+    let mut next_section = 0;
+    let close = |body: &mut String, index: usize| {
+        let section = &snapshot.sections[index];
+        body.push_str(&format!("<p class=\"end\">{}</p>\n</section>\n<hr>\n", escape(&end_of(section, numbers[index]))));
+    };
+
+    for (number, (index, line, command)) in lines.iter().enumerate() {
+        let index = *index;
+        if options.mark_sections {
+            // Sections this line is past end here; sections it is in that have not begun on
+            // the page (their first lines may have been trimmed) begin here.
+            let ended = open.iter().position(|&o| snapshot.sections[o].lines.end <= index);
+            let begins = snapshot.sections[next_section..].iter().take_while(|s| s.lines.start <= index).count();
+            if ended.is_some() || begins > 0 {
+                flush(&mut body, &mut pending);
+            }
+            if let Some(ended) = ended {
+                for o in open.split_off(ended).into_iter().rev() {
+                    close(&mut body, o);
+                }
+            }
+            for s in next_section..next_section + begins {
+                let section = &snapshot.sections[s];
+                next_section += 1;
+                if section.lines.end <= index {
+                    continue;
+                }
+                // Commands never nest, and turns never nest in each other.
+                let keep = match section.kind {
+                    SectionKind::Command => 0,
+                    SectionKind::Turn => open.iter().position(|&o| snapshot.sections[o].kind == SectionKind::Turn).unwrap_or(open.len()),
+                };
+                for o in open.split_off(keep).into_iter().rev() {
+                    close(&mut body, o);
+                }
+                let class = match section.kind {
+                    SectionKind::Command => "command",
+                    SectionKind::Turn => "turn",
+                };
+                body.push_str(&format!("<section class=\"{class}\" aria-label=\"{}\">\n", escape(&name_of(section, numbers[s]))));
+                open.push(s);
+            }
+        }
         let shown = if options.show_line_numbers { format!("{:>width$}  {line}", number + 1) } else { line.clone() };
         text.push_str(&shown);
         text.push('\n');
@@ -469,16 +584,22 @@ pub fn render(snapshot: &Snapshot, keywords: &[Keyword], options: &Options, take
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
+        let is_last = Some(number) == last;
         match level {
             Some(level) if !line.trim().is_empty() => {
                 flush(&mut body, &mut pending);
                 headings += 1;
-                body.push_str(&format!("<h{level}>{}</h{level}>\n", linkify(shown.trim())));
+                let id = if is_last { r#" id="last" tabindex="-1""# } else { "" };
+                body.push_str(&format!("<h{level}{id}>{}</h{level}>\n", linkify(shown.trim())));
             }
+            _ if is_last => pending.push(format!(r#"<span id="last" tabindex="-1">{}</span>"#, linkify(&shown))),
             _ => pending.push(linkify(&shown)),
         }
     }
     flush(&mut body, &mut pending);
+    for o in open.into_iter().rev() {
+        close(&mut body, o);
+    }
 
     let mut summary = vec![
         format!("Output of {}, as of {taken_at}.", snapshot.source),
@@ -508,15 +629,31 @@ const PAGE: &str = r#"<!doctype html>
 :root { color-scheme: light dark; }
 body { font-family: "Segoe UI", sans-serif; margin: 1em; }
 pre { font-family: Consolas, monospace; white-space: pre; margin: 0; }
+#last:focus { outline: 2px solid; }
 h1, h2, h3, h4, h5, h6 { font-family: Consolas, monospace; font-size: 1em; margin: 0.3em 0; white-space: pre-wrap; }
-h1 { font-size: 1.15em; border-top: 1px solid; padding-top: 0.3em; }
+h1 { font-size: 1.15em; }
+.end { font-style: italic; margin: 0.3em 0; }
 </style>
 <script>
 function send(message) {
   if (window.accessterm && window.accessterm.postMessage) { window.accessterm.postMessage(message); }
   else if (window.chrome && window.chrome.webview) { window.chrome.webview.postMessage(message); }
 }
+// The page opens on its last line, where the newest output is, not on the buttons.
+function focusLast() {
+  var last = document.getElementById('last');
+  if (last) { last.focus(); last.scrollIntoView({ block: 'end' }); }
+}
+// Once more a moment later: a screen reader may put its caret back where it was on the last
+// page it saw, and every review page has the same address.
+window.addEventListener('load', function () { focusLast(); setTimeout(focusLast, 300); });
 document.addEventListener('keydown', function (e) {
+  // Tab from the last line goes round to the buttons, not out of the page.
+  if (e.key === 'Tab' && !e.shiftKey && document.activeElement && document.activeElement.id === 'last') {
+    e.preventDefault();
+    document.querySelector('button').focus();
+    return;
+  }
   if (e.key === 'Escape') { e.preventDefault(); send('close'); }
   else if (e.key === 'F5') { e.preventDefault(); send('refresh'); }
   else if (e.ctrlKey && e.shiftKey && (e.key === 'C' || e.key === 'c')) { e.preventDefault(); send('copy'); }
@@ -572,7 +709,7 @@ mod tests {
         assert_eq!(imported.skipped.len(), 1, "{:?}", imported.skipped);
         assert_eq!(imported.keywords[3], Keyword { pattern: "t*d".into(), match_type: MatchType::Wildcard, level: 6, enabled: false });
 
-        let mut list = default_keywords();
+        let mut list = sample_keywords();
         let (added, changed) = merge_keywords(&mut list, &imported.keywords);
         assert_eq!((added, changed), (2, 1)); // claude: and t*d added; warning 3 -> 2
         assert_eq!(list.iter().find(|k| k.pattern == "warning").unwrap().level, 2);
@@ -585,6 +722,15 @@ mod tests {
         let settings = serde_json::json!({ "keywords": list }).to_string();
         assert_eq!(parse_keywords(&settings).unwrap().keywords, list);
         assert!(parse_keywords("nonsense").is_err());
+    }
+
+    /// The three keywords AccessTerm used to start with.
+    fn sample_keywords() -> Vec<Keyword> {
+        vec![
+            Keyword::new("error", MatchType::Anywhere, 2),
+            Keyword::new("failed", MatchType::Anywhere, 2),
+            Keyword::new("warning", MatchType::Anywhere, 3),
+        ]
     }
 
     #[test]
@@ -612,13 +758,79 @@ mod tests {
             source: "pwsh".into(),
             lines: vec!["PS> cargo build".into(), "compiling".into(), "error: oops <x>".into(), "\u{2500}\u{2500}\u{2500}".into(), "".into()],
             commands: HashMap::from([(0, 1)]),
+            sections: vec![],
         };
-        let r = render(&snapshot, &default_keywords(), &Options::default(), "noon");
+        let r = render(&snapshot, &sample_keywords(), &Options::default(), "noon");
         assert!(r.html.contains("<h1>PS&gt; cargo build</h1>"));
-        assert!(r.html.contains("<h2>error: oops &lt;x&gt;</h2>"));
+        // The last line is where the page opens.
+        assert!(r.html.contains("<h2 id=\"last\" tabindex=\"-1\">error: oops &lt;x&gt;</h2>"));
+        assert_eq!(r.html.matches("id=\"last\"").count(), 1);
         assert!(r.html.contains("<pre>\n\ncompiling</pre>"));
+        let plain = Snapshot { source: "x".into(), lines: vec!["a".into(), "b".into(), "".into()], commands: HashMap::new(), sections: vec![] };
+        let r2 = render(&plain, &[], &Options::default(), "noon");
+        assert!(r2.html.contains("<pre>\n\na\n<span id=\"last\" tabindex=\"-1\">b</span></pre>"), "{}", r2.html);
         assert_eq!(r.headings, 2);
         assert_eq!(r.lines, 3); // the blank line at the end is trimmed, as Termview does
         assert!(!r.text.contains('\u{2500}'));
+    }
+
+    #[test]
+    fn commands_and_turns_are_sections_with_ends() {
+        let turn = |lines, is_finished| Section { kind: SectionKind::Turn, lines, is_finished, exit_code: None };
+        let snapshot = Snapshot {
+            source: "claude".into(),
+            lines: vec![
+                "PS> claude".into(),
+                "you: hello".into(),
+                "claude: Hi there.".into(),
+                "you: list files".into(),
+                "tool: Bash(ls)".into(),
+                "a.txt".into(),
+                "claude: One file.".into(),
+                "PS> git pul".into(),
+                "not a git command".into(),
+                "PS> ".into(),
+            ],
+            commands: HashMap::from([(0, 1), (1, 1), (3, 1), (7, 1)]),
+            sections: vec![
+                Section { kind: SectionKind::Command, lines: 0..7, is_finished: true, exit_code: Some(0) },
+                turn(1..3, true),
+                turn(3..7, false),
+                Section { kind: SectionKind::Command, lines: 7..9, is_finished: true, exit_code: Some(1) },
+            ],
+        };
+        let r = render(&snapshot, &[], &Options::default(), "noon");
+        let html = &r.html;
+        let order = [
+            r#"<section class="command" aria-label="Command 1">"#,
+            "<h1>PS&gt; claude</h1>",
+            r#"<section class="turn" aria-label="Turn 1">"#,
+            "<h1>you: hello</h1>",
+            "claude: Hi there.</pre>",
+            "<p class=\"end\">End of turn 1.</p>\n</section>\n<hr>",
+            r#"<section class="turn" aria-label="Turn 2">"#,
+            "tool: Bash(ls)",
+            "<p class=\"end\">Turn 2 has not finished.</p>\n</section>\n<hr>",
+            "<p class=\"end\">End of command 1.</p>\n</section>\n<hr>",
+            r#"<section class="command" aria-label="Command 2">"#,
+            "<p class=\"end\">End of command 2, exit code 1.</p>",
+        ];
+        let mut at = 0;
+        for piece in order {
+            let found = html[at..].find(piece).unwrap_or_else(|| panic!("{piece} not after {at} in\n{html}"));
+            at += found + piece.len();
+        }
+        // The prompt after the last command is outside every section.
+        assert!(html[at..].contains("PS&gt;</span></pre>"), "{html}");
+        assert_eq!(html.matches("<section").count(), html.matches("</section>").count());
+        // Only commands and turns are headings: what Claude Code prints inside a turn is text,
+        // unless a keyword says otherwise.
+        assert_eq!(html.matches("<h1>").count(), 4);
+        assert!(!html.contains("<h2>"));
+        // Off, there are no sections, and the headings are the same.
+        let off = Options { mark_sections: false, ..Options::default() };
+        let r = render(&snapshot, &[], &off, "noon");
+        assert!(!r.html.contains("<section") && !r.html.contains("End of"));
+        assert_eq!(r.html.matches("<h1>").count(), 4);
     }
 }
