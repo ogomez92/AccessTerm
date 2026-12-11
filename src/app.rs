@@ -85,6 +85,10 @@ pub struct TermWindow {
     tabs: RefCell<Vec<Rc<RefCell<Tab>>>>,
     hwnd: isize,
     _timer: Timer<Frame>,
+    /// Set when a terminal should get focus once the window is really in front. Windows
+    /// activates a new window after we ask for focus, and wxWidgets then hands focus to what
+    /// it last remembered -- at first, the tab bar -- so the tick puts it back.
+    focus_pending: std::cell::Cell<bool>,
 }
 
 thread_local! {
@@ -154,6 +158,7 @@ fn global_tick() {
         FIRST_LAUNCH.with(|l| *l.borrow_mut() = Some(request.into_launch()));
         window.add_tab(None);
         bring_to_front(&window);
+        window.focus_pending.set(true);
     }
     let all = windows();
     let mut tabs = Vec::new();
@@ -342,7 +347,7 @@ pub fn open_window(from: Option<std::path::PathBuf>) -> Rc<TermWindow> {
     let notebook = Notebook::builder(&frame).build();
     let hwnd = frame.get_handle() as isize;
     let timer = Timer::new(&frame);
-    let window = Rc::new(TermWindow { frame, notebook, tabs: RefCell::new(Vec::new()), hwnd, _timer: timer });
+    let window = Rc::new(TermWindow { frame, notebook, tabs: RefCell::new(Vec::new()), hwnd, _timer: timer, focus_pending: std::cell::Cell::new(true) });
     WINDOWS.with(|w| w.borrow_mut().push(window.clone()));
 
     let weak = Rc::downgrade(&window);
@@ -481,6 +486,13 @@ impl TermWindow {
 
     fn tick(&self) {
         global_tick();
+        if self.focus_pending.get() {
+            let foreground = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() } as isize;
+            if foreground == self.hwnd {
+                self.focus_pending.set(false);
+                self.with_active(|t| t.focus_default());
+            }
+        }
         let now = Instant::now();
         let tabs = self.tabs.borrow().clone();
         for tab in tabs {
