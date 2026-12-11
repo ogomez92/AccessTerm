@@ -139,7 +139,12 @@ shell and to programs.
 - **Tab** completes. What you have typed goes to PowerShell, it completes at your caret, and
   the completed line comes back onto the command line. What is spoken is the word the
   completion produced; when there are several possibilities they are listed: "Get-Ch, 12
-  possibilities: Get-ChildItem, Get-Character, ...".
+  possibilities: Get-ChildItem, Get-Character, ...". Anywhere else (a program, bash over
+  ssh) Tab goes to whatever is running, after anything you typed.
+- **Left, Right, Home, End, Delete and Backspace** move through and edit the command line
+  while it has text, so you can review what you typed. On an empty command line, when the
+  program running reads single keys, they go to that program: a setting that Left and Right
+  change (Claude Code's effort level), or the line a remote shell holds after Tab.
 - **Ctrl+C** copies when text is selected, and otherwise sends Control-C (interrupt). **Ctrl+D**
   and **Ctrl+L** go to the shell; **Ctrl+Z** on an empty line sends Control-Z (end of input on
   Windows), and otherwise undoes. **Escape** and **Shift+Tab** go to the program (Escape
@@ -154,7 +159,9 @@ shell and to programs.
 - **Ctrl+V** pastes. A single line is inserted for you to look at before it runs. A paste with
   several lines is not flattened onto one -- line breaks carry meaning -- so it is saved as a
   script and the command that runs it is put on the line instead; press Enter to run it, and
-  the transcript records exactly what ran.
+  the transcript records exactly what ran. That is only at the shell's prompt: while a program
+  is running (Claude Code, a Python prompt), several lines go straight to it as a paste, as in
+  any other terminal.
 
 #### Vi-style editing of the command line
 

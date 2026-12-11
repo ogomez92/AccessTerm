@@ -660,6 +660,13 @@ impl Tab {
         if self.session.has_command_markers() { self.session.program_is_running() } else { self.shell_kind == ShellKind::Cmd }
     }
 
+    /// Whether a program, not the shell's prompt, is reading what is typed now. At PowerShell
+    /// the markers say; at the Command Prompt, which has none, a program reading single keys
+    /// (Claude Code) does, while the prompt itself reads lines.
+    pub fn program_has_input(&self) -> bool {
+        if self.session.has_command_markers() { self.session.program_is_running() } else { self.wants_keys() }
+    }
+
     /// Whether the program running reads single keys rather than lines -- a "press 1 to 5"
     /// menu, `choice`, Claude Code -- so a key it is waiting for should not wait for Enter.
     /// Not while a full-screen program has the screen: every key goes to it already.
@@ -769,6 +776,14 @@ impl Tab {
             self.vi.reset();
         }
 
+        if self.keys_to_program(code, alt, ctrl) {
+            if let Some(bytes) = keys::encode_special(code, shift, alt, ctrl, self.session.application_cursor_keys()) {
+                self.sent_ahead.clear();
+                self.send_bytes(&bytes);
+            }
+            return true;
+        }
+
         match code {
             WXK_RETURN | WXK_NUMPAD_ENTER => {
                 self.submit();
@@ -816,6 +831,20 @@ impl Tab {
             }
             _ => false,
         }
+    }
+
+    /// Whether an editing key on the command line belongs to the program instead. With text
+    /// on the line, Left, Right and the rest move through it, to review it. With the line
+    /// empty there is nothing here to move through, so when the program running reads single
+    /// keys -- a slider or menu that Left and Right change, a remote shell holding the line
+    /// that Tab completed -- they go to it, as in any other terminal. Backspace stays here
+    /// while there are digits sent ahead to take back.
+    fn keys_to_program(&self, code: i32, alt: bool, ctrl: bool) -> bool {
+        let editing = matches!(
+            code,
+            WXK_LEFT | WXK_RIGHT | WXK_HOME | WXK_END | WXK_DELETE | WXK_NUMPAD_LEFT | WXK_NUMPAD_RIGHT | WXK_NUMPAD_HOME | WXK_NUMPAD_END | WXK_NUMPAD_DELETE
+        ) || (code == WXK_BACK && self.sent_ahead.is_empty());
+        editing && !alt && !(ctrl && code == WXK_BACK) && self.input.get_value().is_empty() && self.wants_keys()
     }
 
     fn input_char(&mut self, code: i32, alt: bool, ctrl: bool) -> bool {
@@ -959,6 +988,8 @@ impl Tab {
     /// integration); the caret goes to the shell too, so completion happens where it is.
     fn complete(&mut self) {
         if !self.local_history() || self.shell_kind != ShellKind::PowerShell {
+            // Anything else -- a program, a remote shell -- gets the Tab itself, after what is
+            // typed here.
             self.send_to_shell(&[0x09]);
             return;
         }
@@ -1037,7 +1068,7 @@ impl Tab {
     /// breaks in it is not flattened -- they carry meaning, like a here-string's end or the
     /// body of a loop -- so it is saved as a script, and the command that runs it is put on
     /// the line: still a command to look at before it runs, and the transcript records
-    /// exactly what ran.
+    /// exactly what ran. While a program is running, the lines go to it as a paste.
     pub fn paste(&mut self) {
         if self.exited {
             return;
@@ -1051,6 +1082,15 @@ impl Tab {
         let line = normalized.strip_suffix('\n').unwrap_or(&normalized).to_string();
         if !line.contains('\n') {
             self.input.write_text(&line);
+            return;
+        }
+        if self.program_has_input() {
+            // A running program (Claude Code, a REPL) gets the lines as a paste, as it would in
+            // any terminal: a script is only for the shell's own prompt.
+            self.send_to_shell(&[]);
+            self.paste_to_program(&normalized);
+            let count = line.matches('\n').count() + 1;
+            self.announcer.announce_now(&format!("Pasted {count} lines to the program"), Priority::High);
             return;
         }
         let ended = if normalized.ends_with('\n') { normalized.clone() } else { format!("{normalized}\n") };
@@ -2107,7 +2147,7 @@ impl Tab {
             return;
         }
         let ended = format!("{line}\n");
-        let at_prompt = !self.program_running() && self.screen_lines.is_none();
+        let at_prompt = !self.program_has_input() && self.screen_lines.is_none();
         match at_prompt.then(|| self.save_as_script(&ended)).flatten() {
             Some(command) => self.submit_text(&command),
             None => {
