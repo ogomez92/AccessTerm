@@ -25,8 +25,8 @@ pub struct Settings {
     pub repeat_threshold: usize,
     /// vi-style modal editing on the command line.
     pub vi_command_line: bool,
-    /// Draw the colours programs ask for in the transcript.
-    pub show_colors: bool,
+    /// Name the colours in new output as it is spoken: "(red) error".
+    pub announce_colors: bool,
     /// The shell to start: "pwsh", "powershell", "cmd", or a full command line.
     pub shell: String,
     /// Trim the oldest lines when the transcript grows past `auto_clear_limit` characters.
@@ -57,6 +57,8 @@ pub struct Settings {
     /// In the output review, each command and turn is a region that says where it ends,
     /// with a separator after it.
     pub review_mark_sections: bool,
+    /// In the output review, a separator wherever the colour of the lines changes.
+    pub review_separate_colors: bool,
     /// Shortcuts changed from their defaults, by command name; empty for none.
     pub key_bindings: std::collections::BTreeMap<String, String>,
     /// Where new tabs and windows start.
@@ -121,7 +123,7 @@ impl Default for Settings {
             indentation: Indentation::Spoken,
             repeat_threshold: 4,
             vi_command_line: false,
-            show_colors: true,
+            announce_colors: false,
             shell: String::new(),
             auto_clear: true,
             auto_clear_limit: 100_000,
@@ -137,6 +139,7 @@ impl Default for Settings {
             review_command_level: 1,
             review_turn_level: 1,
             review_mark_sections: true,
+            review_separate_colors: false,
             key_bindings: std::collections::BTreeMap::new(),
             new_tab_folder: NewTabFolder::Current,
             new_tab_custom_folder: String::new(),

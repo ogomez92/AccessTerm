@@ -27,7 +27,7 @@ pub mod net;
 pub mod server;
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 use std::sync::mpsc::{SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -87,9 +87,17 @@ struct Mirror {
     generation: u64,
     /// Lines trimmed off the front before `lines[0]`: line numbers sent are absolute.
     base: u64,
+    /// The transcript's lines as they were...
     lines: Vec<String>,
-    commands: Vec<u64>,
+    /// ...the heading level each had as a command or turn...
+    heads: Vec<Option<u8>>,
+    /// ...and each as sent, after the output review (see `shown_line`).
+    shown: Vec<serde_json::Value>,
+    /// The review settings the lines were shown with: when they change, all is sent again.
+    render_key: String,
     sections: Vec<serde_json::Value>,
+    /// The lines a separator goes before, where the colour changes: absolute numbers.
+    breaks: BTreeSet<u64>,
     screen: Option<Vec<String>>,
     state: String,
     state_checked: Option<Instant>,
@@ -263,6 +271,73 @@ pub struct TabRef {
     pub tab: Rc<RefCell<Tab>>,
 }
 
+/// The output review's settings, for showing lines on the remote page as the review does:
+/// the same lines left out, drawing and timestamps taken out, and the same headings.
+struct Render {
+    key: String,
+    options: crate::review::Options,
+    matcher: crate::review::Matcher,
+    settings: crate::settings::Settings,
+}
+
+thread_local! {
+    static RENDER: RefCell<Option<Rc<Render>>> = const { RefCell::new(None) };
+}
+
+/// The review's settings as they are now; the keywords are compiled again only when they
+/// changed.
+fn render_settings() -> Rc<Render> {
+    let settings = crate::settings::get();
+    let key = json!({
+        "keywords": settings.keywords,
+        "drawing": settings.review_strip_drawing,
+        "timestamps": settings.review_strip_timestamps,
+        "blank": settings.review_keep_blank_lines,
+        "command": settings.review_command_level,
+        "turn": settings.review_turn_level,
+        "colors": settings.review_separate_colors,
+    })
+    .to_string();
+    RENDER.with(|r| {
+        let mut r = r.borrow_mut();
+        if let Some(current) = r.as_ref().filter(|c| c.key == key) {
+            return current.clone();
+        }
+        let render = Rc::new(Render {
+            options: crate::review::Options::from_settings(&settings),
+            matcher: crate::review::Matcher::new(&settings.keywords),
+            key,
+            settings,
+        });
+        *r = Some(render.clone());
+        render
+    })
+}
+
+/// A line as the page gets it: null when the review leaves it out, its text, or its text
+/// and heading level as [text, level]. As on the review page, a blank line right after
+/// another (or at the very start) is left out: a run of them says no more than one.
+/// `blank_before` says whether the last line shown before this one was blank, and is
+/// brought up to date.
+fn shown_line(raw: &str, head: Option<u8>, render: &Render, blank_before: &mut bool) -> serde_json::Value {
+    let shown = match crate::review::remote_line(raw, head, &render.matcher, &render.options) {
+        None => return serde_json::Value::Null,
+        Some((text, None)) => json!(text),
+        Some((text, Some(level))) => json!([text, level]),
+    };
+    let blank = shown.as_str().is_some_and(|text| text.trim().is_empty());
+    if blank && *blank_before {
+        return serde_json::Value::Null;
+    }
+    *blank_before = blank;
+    shown
+}
+
+/// Whether the last line shown before line `index` is blank, or there is none.
+fn blank_before(shown: &[serde_json::Value], index: usize) -> bool {
+    shown[..index.min(shown.len())].iter().rev().find(|v| !v.is_null()).is_none_or(|v| v.as_str().is_some_and(|t| t.trim().is_empty()))
+}
+
 /// How often the input mode of a watched terminal is looked at (see console_mode.rs).
 const STATE_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -324,6 +399,7 @@ pub fn sync(tabs: &[TabRef]) -> (usize, Vec<String>) {
     }
 
     // What changed in the watched terminals.
+    let render = render_settings();
     let watched: std::collections::HashSet<u64> = hub.clients.values().filter_map(|c| c.watching).collect();
     hub.mirrors.retain(|id, _| watched.contains(id));
     let now = Instant::now();
@@ -337,9 +413,9 @@ pub fn sync(tabs: &[TabRef]) -> (usize, Vec<String>) {
         let id = tab.id;
         let needs_snapshot = hub.clients.values().any(|c| c.watching == Some(id) && c.needs_snapshot);
         let mirror_missing = !hub.mirrors.contains_key(&id);
-        let epoch_changed = hub.mirrors.get(&id).is_some_and(|m| m.epoch != tab.transcript_epoch);
+        let epoch_changed = hub.mirrors.get(&id).is_some_and(|m| m.epoch != tab.transcript_epoch || m.render_key != render.key);
         if mirror_missing || epoch_changed {
-            hub.mirrors.insert(id, snapshot_mirror(&tab));
+            hub.mirrors.insert(id, snapshot_mirror(&tab, &render));
             let message = snapshot_message(&tab, &hub.mirrors[&id]);
             hub.send_to_watchers(id, &message, false);
             for client in hub.clients.values_mut() {
@@ -350,7 +426,7 @@ pub fn sync(tabs: &[TabRef]) -> (usize, Vec<String>) {
         } else {
             let messages = {
                 let mirror = hub.mirrors.get_mut(&id).unwrap();
-                diff(&tab, mirror)
+                diff(&tab, mirror, &render)
             };
             for message in messages {
                 hub.send_to_watchers(id, &message, true);
@@ -439,14 +515,41 @@ fn sections(tab: &Tab) -> Vec<serde_json::Value> {
         .collect()
 }
 
-fn snapshot_mirror(tab: &Tab) -> Mirror {
+/// The lines that get a separator before them, as in the output review: where the colour
+/// changes, if the review's settings ask for it. Lines the page leaves out do not count.
+fn color_breaks(shown: &[serde_json::Value], heads: &[Option<u8>], colors: &[Option<String>], base: u64, options: &crate::review::Options) -> BTreeSet<u64> {
+    let mut breaks = BTreeSet::new();
+    if !options.separate_colors {
+        return breaks;
+    }
+    let mut changes = crate::review::ColorChanges::default();
+    for (i, value) in shown.iter().enumerate() {
+        let text = value.as_str().or_else(|| value.get(0).and_then(|t| t.as_str())).unwrap_or("");
+        let is_command = heads.get(i).is_some_and(Option::is_some);
+        if changes.at(text, is_command, colors.get(i).and_then(Option::as_ref)) {
+            breaks.insert(base + i as u64);
+        }
+    }
+    breaks
+}
+
+fn snapshot_mirror(tab: &Tab, render: &Render) -> Mirror {
+    let lines = tab.session.transcript.lines.clone();
+    let headings = tab.review_headings(&render.settings);
+    let heads: Vec<Option<u8>> = (0..lines.len()).map(|i| headings.get(&i).copied()).collect();
+    let mut blank = true;
+    let shown: Vec<serde_json::Value> = lines.iter().zip(&heads).map(|(line, head)| shown_line(line, *head, render, &mut blank)).collect();
+    let breaks = color_breaks(&shown, &heads, &tab.session.transcript.colors, tab.lines_trimmed, &render.options);
     Mirror {
         epoch: tab.transcript_epoch,
         generation: tab.remote_generation,
         base: tab.lines_trimmed,
-        lines: tab.session.transcript.lines.clone(),
-        commands: tab.command_lines().into_iter().map(|l| l as u64 + tab.lines_trimmed).collect(),
+        lines,
+        heads,
+        shown,
+        render_key: render.key.clone(),
         sections: sections(tab),
+        breaks,
         screen: tab.screen().cloned(),
         state: String::new(),
         state_checked: None,
@@ -459,16 +562,16 @@ fn snapshot_message(tab: &Tab, mirror: &Mirror) -> String {
         "tab": tab.id,
         "title": tab.title,
         "base": mirror.base,
-        "lines": mirror.lines,
-        "commands": mirror.commands,
+        "lines": mirror.shown,
         "sections": mirror.sections,
+        "breaks": mirror.breaks,
         "screen": mirror.screen,
     })
     .to_string()
 }
 
 /// The messages that bring a browser's copy of the terminal up to date with it.
-fn diff(tab: &Tab, mirror: &mut Mirror) -> Vec<String> {
+fn diff(tab: &Tab, mirror: &mut Mirror, render: &Render) -> Vec<String> {
     let mut out = Vec::new();
     if mirror.generation == tab.remote_generation {
         return out;
@@ -481,39 +584,77 @@ fn diff(tab: &Tab, mirror: &mut Mirror) -> Vec<String> {
     if trimmed > mirror.base {
         let drop = ((trimmed - mirror.base) as usize).min(mirror.lines.len());
         mirror.lines.drain(..drop);
+        mirror.heads.drain(..drop);
+        mirror.shown.drain(..drop);
         mirror.base = trimmed;
         out.push(json!({ "t": "trim", "tab": id, "base": trimmed }).to_string());
     }
     if current.len() < mirror.lines.len() {
-        // Lines went away from the end, which only a clear does: start over.
-        *mirror = snapshot_mirror(tab);
-        out.clear();
-        out.push(snapshot_message(tab, mirror));
-        return out;
+        // Blank lines went from the end (a clear changes the epoch instead, and is sent whole).
+        let keep = current.len();
+        mirror.lines.truncate(keep);
+        mirror.heads.truncate(keep);
+        mirror.shown.truncate(keep);
+        out.push(json!({ "t": "cut", "tab": id, "at": mirror.base + keep as u64 }).to_string());
     }
-    let mut set = Vec::new();
-    for (i, (old, new)) in mirror.lines.iter_mut().zip(current.iter()).enumerate() {
-        if old != new {
-            set.push(json!([mirror.base + i as u64, new]));
-            *old = new.clone();
+    // A line is shown again when it changed, or became a command or stopped being one; and
+    // so is a blank line after it, which shows or not by what is above it.
+    let headings = tab.review_headings(&render.settings);
+    let from = mirror.lines.len();
+    // The lines that changed or are new: an empty range when none did.
+    let mut changed = if current.len() > from { from..current.len() } else { usize::MAX..0 };
+    for (i, new) in current.iter().enumerate().take(from) {
+        let head = headings.get(&i).copied();
+        if mirror.lines[i] != *new || mirror.heads[i] != head {
+            mirror.lines[i] = new.clone();
+            mirror.heads[i] = head;
+            changed.start = changed.start.min(i);
+            changed.end = changed.end.max(i + 1);
         }
     }
-    let appended: Vec<String> = current[mirror.lines.len()..].to_vec();
-    if !set.is_empty() || !appended.is_empty() {
-        let at = mirror.base + mirror.lines.len() as u64;
-        out.push(json!({ "t": "lines", "tab": id, "set": set, "at": at, "append": appended }).to_string());
-        mirror.lines.extend(appended);
+    for (k, line) in current[from..].iter().enumerate() {
+        mirror.lines.push(line.clone());
+        mirror.heads.push(headings.get(&(from + k)).copied());
     }
-
-    let commands: Vec<u64> = tab.command_lines().into_iter().map(|l| l as u64 + tab.lines_trimmed).collect();
-    if commands != mirror.commands {
-        out.push(json!({ "t": "commands", "tab": id, "commands": commands }).to_string());
-        mirror.commands = commands;
+    let mut set = Vec::new();
+    let mut appended = Vec::new();
+    if changed.start < changed.end {
+        let mut blank = blank_before(&mirror.shown, changed.start);
+        for i in changed.start..mirror.lines.len() {
+            let shown = shown_line(&mirror.lines[i], mirror.heads[i], render, &mut blank);
+            if i >= from {
+                appended.push(shown);
+                continue;
+            }
+            let same = shown == mirror.shown[i];
+            if !same {
+                set.push(json!([mirror.base + i as u64, shown.clone()]));
+            }
+            // Past the lines that changed, a line with text showing as before: what comes after
+            // it shows as it did.
+            let text = !shown.is_null() && !shown.as_str().is_some_and(|t| t.trim().is_empty());
+            mirror.shown[i] = shown;
+            if same && text && i >= changed.end {
+                break;
+            }
+        }
+    }
+    if !set.is_empty() || !appended.is_empty() {
+        let at = mirror.base + from as u64;
+        out.push(json!({ "t": "lines", "tab": id, "set": set, "at": at, "append": appended }).to_string());
+        mirror.shown.extend(appended);
     }
     let sections = sections(tab);
     if sections != mirror.sections {
         out.push(json!({ "t": "sections", "tab": id, "sections": sections }).to_string());
         mirror.sections = sections;
+    }
+    let breaks = color_breaks(&mirror.shown, &mirror.heads, &tab.session.transcript.colors, mirror.base, &render.options);
+    if breaks != mirror.breaks {
+        let add: Vec<&u64> = breaks.difference(&mirror.breaks).collect();
+        let remove: Vec<&u64> = mirror.breaks.difference(&breaks).collect();
+        out.push(json!({ "t": "breaks", "tab": id, "add": add, "remove": remove }).to_string());
+        mirror.breaks = breaks;
     }
 
     let screen = tab.screen().cloned();
@@ -522,4 +663,20 @@ fn diff(tab: &Tab, mirror: &mut Mirror) -> Vec<String> {
         mirror.screen = screen;
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn colour_changes_break_as_in_the_review() {
+        let shown = [json!(["PS> make", 1]), json!("start"), json!(["bad", 2]), json!(null), json!("worse"), json!("done")];
+        let heads = [Some(1), None, None, None, None, None];
+        let red = || Some("red".to_string());
+        let colors = [Some("yellow".to_string()), None, red(), Some("blue".to_string()), red(), None];
+        let on = crate::review::Options { separate_colors: true, ..Default::default() };
+        assert_eq!(color_breaks(&shown, &heads, &colors, 10, &on).into_iter().collect::<Vec<_>>(), [12, 15]);
+        assert!(color_breaks(&shown, &heads, &colors, 10, &Default::default()).is_empty());
+    }
 }

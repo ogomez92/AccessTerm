@@ -107,6 +107,7 @@ pub struct Tab {
     completion_remote: bool,
     live_text: String,
     announced_live_text: String,
+    live_news: crate::announcer::LiveNews,
     /// The title the program set, or the shell's name.
     pub title: String,
     pub title_changed: bool,
@@ -254,8 +255,7 @@ impl Tab {
         sizer.add(&pane, 0, SizerFlag::Expand | SizerFlag::All, 6);
         panel.set_sizer(sizer, true);
 
-        let dark = crate::app::is_dark();
-        let rich = RichText::new(transcript_ctrl.get_handle(), dark);
+        let rich = RichText::new(transcript_ctrl.get_handle());
 
         let command = match &launch.shell {
             Some(name) => shell::shell_command_named(name),
@@ -287,6 +287,7 @@ impl Tab {
             completion_remote: false,
             live_text: String::new(),
             announced_live_text: String::new(),
+            live_news: crate::announcer::LiveNews::default(),
             title: command.display_name.clone(),
             title_changed: true,
             shell_kind: command.kind,
@@ -320,7 +321,6 @@ impl Tab {
 
         {
             let mut t = tab.borrow_mut();
-            t.rich.colors = settings::get().show_colors;
             let folder = launch.dir.as_ref().map(|d| format!(" Folder: {}.", d.display())).unwrap_or_default();
             t.append_external(&[format!(
                 "AccessTerm ready. Shell: {}.{folder} Ctrl+1 transcript, Ctrl+2 command line.",
@@ -588,6 +588,11 @@ impl Tab {
 
     // -- Sending --------------------------------------------------------------------------
 
+    /// How long the Enter after a line waits behind its text (see `enter_delay`).
+    fn enter_delay(&self) -> Duration {
+        enter_delay(self.program_has_input() || self.screen_lines.is_some())
+    }
+
     /// Sends a line the user typed. The Enter goes as a write of its own, a moment after the
     /// text: programs tell typing from pasting by how much arrives at once, and Claude Code
     /// treats anything over about sixty bytes as a paste -- so an Enter in the same write is
@@ -604,7 +609,8 @@ impl Tab {
             }
         }
         self.flush_outbox();
-        self.after(Duration::from_millis(20), Scheduled::Send(b"\r".to_vec()));
+        let delay = self.enter_delay();
+        self.after(delay, Scheduled::Send(b"\r".to_vec()));
     }
 
     fn send_bytes(&mut self, bytes: &[u8]) {
@@ -739,32 +745,15 @@ impl Tab {
             self.paste();
             return true;
         }
-        if ctrl && !alt && !shift {
-            match code {
-                c if c == 'C' as i32 => {
-                    let (from, to) = self.input.get_selection();
-                    if from != to {
-                        return false;
-                    }
-                    self.send_to_shell(&[0x03]);
-                    return true;
-                }
-                c if c == 'D' as i32 => {
-                    self.send_to_shell(&[0x04]);
-                    return true;
-                }
-                c if c == 'L' as i32 => {
-                    self.send_to_shell(&[0x0c]);
-                    return true;
-                }
-                c if c == 'Z' as i32 => {
-                    if self.input.get_value().is_empty() {
-                        self.send_to_shell(&[0x1a]);
-                        return true;
-                    }
-                    return false;
-                }
-                _ => {}
+        // Ctrl+R in vi's normal mode is redo.
+        let vi_redo = ctrl && code == 'R' as i32 && self.vi_active() && self.vi.mode == ViMode::Normal;
+        if !vi_redo {
+            let (from, to) = self.input.get_selection();
+            let has_text = !self.input.get_value().is_empty();
+            if let Some(bytes) = keys::encode_from_command_line(code, shift, alt, ctrl, has_text, from != to) {
+                self.sent_ahead.clear();
+                self.send_to_shell(&bytes);
+                return true;
             }
         }
 
@@ -785,6 +774,14 @@ impl Tab {
         }
 
         match code {
+            // Not "send the line": the program may give these a meaning of their own.
+            WXK_RETURN | WXK_NUMPAD_ENTER if ctrl || shift => {
+                if let Some(bytes) = keys::encode_special(code, shift, alt, ctrl, false) {
+                    self.sent_ahead.clear();
+                    self.send_to_shell(&bytes);
+                }
+                true
+            }
             WXK_RETURN | WXK_NUMPAD_ENTER => {
                 self.submit();
                 true
@@ -1471,25 +1468,36 @@ impl Tab {
     fn append_external(&mut self, lines: &[String]) {
         self.remote_generation += 1;
         self.session.append_external(lines);
-        self.mirror_appended(lines, &[]);
+        self.mirror_appended(lines);
     }
 
-    fn mirror_appended(&mut self, lines: &[String], styles: &[Vec<crate::session::StyleRun>]) {
+    fn mirror_appended(&mut self, lines: &[String]) {
         if lines.is_empty() || self.screen_lines.is_some() {
             return;
         }
         let follow = self.should_follow_output();
-        self.rich.append_lines(lines, styles, follow);
+        self.rich.append_lines(lines, follow);
     }
 
-    fn mirror_edits(&mut self, edits: &[crate::transcript::Edit], styles: &[Vec<crate::session::StyleRun>]) {
+    /// Blank lines went from the end of the transcript (see Session::drop_blank_tail): the
+    /// text goes from `offset` on. A caret that was in them is left at the end.
+    fn mirror_truncated(&mut self, offset: usize) {
+        self.last_command_offset = self.last_command_offset.filter(|&o| o <= offset);
+        if self.screen_lines.is_some() || offset >= self.rich.len() {
+            return;
+        }
+        let follow = self.should_follow_output();
+        let length = self.rich.len() - offset;
+        self.rich.replace(offset, length, "", follow);
+    }
+
+    fn mirror_edits(&mut self, edits: &[crate::transcript::Edit]) {
         if edits.is_empty() || self.screen_lines.is_some() {
             return;
         }
         let follow = self.should_follow_output();
-        for (index, edit) in edits.iter().enumerate() {
-            let runs = styles.get(index).map(Vec::as_slice).unwrap_or(&[]);
-            self.rich.replace(edit.location, edit.length, &edit.text, runs, follow);
+        for edit in edits {
+            self.rich.replace(edit.location, edit.length, &edit.text, follow);
             let delta = utf16_len(&edit.text) as isize - edit.length as isize;
             if let Some(offset) = self.last_command_offset {
                 if offset >= edit.location + edit.length {
@@ -1519,16 +1527,27 @@ impl Tab {
         });
         self.drop_echo(&mut lines, update);
         let key_window = self.is_key_window();
-        if !key_window && !self.remote_watched {
+        if (!key_window && !self.remote_watched) || self.enter_pending() {
             return;
         }
         // The current line is often the last line just printed: said once, not twice.
         let extra: Vec<String> = extra.into_iter().filter(|e| !lines.iter().any(|l| trim_ws(l) == trim_ws(e))).collect();
-        let all: Vec<String> = lines.into_iter().chain(extra).map(|l| prompt_default_spoken(&l)).collect();
+        let all: Vec<String> = lines
+            .into_iter()
+            .chain(extra)
+            .map(|l| prompt_default_spoken(&if s.announce_colors { crate::colors::spoken(&l, update) } else { l }))
+            .collect();
         self.tell_remote(&all);
         if key_window {
             self.announcer.enqueue(all);
         }
+    }
+
+    /// Whether the Enter of a line just sent is still on its way (see `enter_delay`). Until it
+    /// arrives, what the program shows is its reaction to the text being typed -- the text
+    /// in its input box, the suggestions it offers for it -- not news, and it is not said.
+    fn enter_pending(&self) -> bool {
+        self.scheduled.iter().any(|(_, action)| matches!(action, Scheduled::Send(bytes) if bytes.as_slice() == b"\r"))
     }
 
     /// Whether this is the question the user answered last, as the screen shows it now:
@@ -1579,6 +1598,7 @@ impl Tab {
     fn live_question(&mut self, update: &TerminalUpdate) -> Vec<String> {
         if !update.program_is_running {
             self.announced_live_text.clear();
+            self.live_news.reset();
             return vec![];
         }
         if update.live_text_is_user_echo {
@@ -1596,11 +1616,20 @@ impl Tab {
         if asked_again {
             self.answered = None;
             self.reask_armed = false;
+            self.live_news.note(&update.live_text);
+            self.announced_live_text = question.clone();
+            return vec![question];
         } else if question == self.announced_live_text || self.is_answered(&question) {
             return vec![];
         }
-        self.announced_live_text = question.clone();
-        vec![question]
+        self.announced_live_text = question;
+        // What changed in it: the cursor's line when it changed (what it added, when it grew),
+        // and what shows under it once. Not the line just sent, shown back in the program's
+        // input box before it takes it.
+        let echo = self.pending_echo.clone();
+        let mut news = self.live_news.news(&update.live_text, update.live_text_is_fallback);
+        news.retain(|line| !echo.as_deref().is_some_and(|echo| is_echo(line, echo)));
+        news
     }
 
     fn set_passthrough(&mut self, on: bool) {
@@ -1638,10 +1667,11 @@ impl Tab {
             return;
         }
         let add_periods = settings::get().add_periods;
-        for line in lines {
-            let text = trim_ws(line);
-            if !text.is_empty() && self.remote_speech.len() < 500 {
-                self.remote_speech.push(if add_periods { crate::announcer::with_period(text) } else { text.to_string() });
+        // Said as the screen reader here hears it: each line on its own, blank lines and
+        // lines of nothing but drawing left out.
+        for text in crate::announcer::speakable(lines) {
+            if self.remote_speech.len() < 500 {
+                self.remote_speech.push(if add_periods { crate::announcer::with_period(&text) } else { text });
             }
         }
     }
@@ -1731,7 +1761,6 @@ impl Tab {
             let text = transcript.text("\n");
             let length = transcript.length;
             self.rich.set_all(&text, length);
-            // Redraw the colours too: the screen replaced them.
             self.move_caret(length);
             self.rich.scroll_to_end();
             self.tell_remote(&["Returned to transcript".to_string()]);
@@ -1740,8 +1769,11 @@ impl Tab {
             }
         }
 
-        self.mirror_edits(&update.edits, &update.edit_styles);
-        self.mirror_appended(&update.new_lines, &update.new_line_styles);
+        self.mirror_edits(&update.edits);
+        self.mirror_appended(&update.new_lines);
+        if let Some((_, offset)) = update.truncated {
+            self.mirror_truncated(offset);
+        }
         let failures: Vec<String> = update
             .finished_commands
             .iter()
@@ -1798,7 +1830,7 @@ impl Tab {
         self.remote_generation += 1;
         self.last_command_offset = self.last_command_offset.and_then(|o| o.checked_sub(removed));
         if self.screen_lines.is_none() {
-            self.rich.replace(0, removed, "", &[], follow);
+            self.rich.replace(0, removed, "", follow);
         }
     }
 
@@ -1826,27 +1858,30 @@ impl Tab {
     /// What the output review shows: the transcript with its commands marked, or the screen
     /// while a full-screen program has it.
     pub fn review_snapshot(&self) -> crate::review::Snapshot {
-        let s = settings::get();
+        let (lines, colors, commands, sections) = match &self.screen_lines {
+            Some(screen) => (screen.clone(), vec![], std::collections::HashMap::new(), vec![]),
+            None => (self.session.transcript.lines.clone(), self.session.transcript.colors.clone(), self.review_headings(&settings::get()), self.sections()),
+        };
+        crate::review::Snapshot { source: self.title.clone(), lines, colors, commands, sections }
+    }
+
+    /// The transcript lines that are commands and turns, and the heading level the output
+    /// review (and the remote page) gives each.
+    pub fn review_headings(&self, s: &settings::Settings) -> std::collections::HashMap<usize, u8> {
         let level = |l: u8| (l >= crate::review::MIN_LEVEL).then(|| l.min(crate::review::MAX_LEVEL));
         let (command_level, turn_level) = (level(s.review_command_level), level(s.review_turn_level));
         let mut commands = std::collections::HashMap::new();
-        let (lines, sections) = match &self.screen_lines {
-            Some(screen) => (screen.clone(), vec![]),
-            None => {
-                for block in self.navigable_blocks() {
-                    if let Some(level) = command_level {
-                        commands.insert(block.command_line(), level);
-                    }
-                    if let Some(level) = turn_level {
-                        for turn in &block.turns {
-                            commands.insert(turn.command_line(), level);
-                        }
-                    }
-                }
-                (self.session.transcript.lines.clone(), self.sections())
+        for block in self.navigable_blocks() {
+            if let Some(level) = command_level {
+                commands.insert(block.command_line(), level);
             }
-        };
-        crate::review::Snapshot { source: self.title.clone(), lines, commands, sections }
+            if let Some(level) = turn_level {
+                for turn in &block.turns {
+                    commands.insert(turn.command_line(), level);
+                }
+            }
+        }
+        commands
     }
 
     /// Where each command, and each turn inside one, starts and ends, in transcript lines,
@@ -2018,10 +2053,6 @@ impl Tab {
         self.send_bytes(b"\x1b[Z");
     }
 
-    pub fn set_colors(&mut self, on: bool) {
-        self.rich.colors = on;
-    }
-
     /// Finds `text` in the transcript, forward or back from the caret, wrapping around.
     pub fn find(&mut self, text: &str, forward: bool) {
         self.find_text = text.to_string();
@@ -2091,18 +2122,6 @@ impl Tab {
         self.screen_lines.as_ref()
     }
 
-    /// The transcript lines that hold a command, or a turn inside one: headings in a browser.
-    pub fn command_lines(&self) -> Vec<usize> {
-        let mut lines = Vec::new();
-        for block in self.navigable_blocks() {
-            lines.push(block.command_line());
-            lines.extend(block.turns.iter().map(CommandBlock::command_line));
-        }
-        lines.sort_unstable();
-        lines.dedup();
-        lines
-    }
-
     /// What a browser asked this terminal to do.
     pub fn remote_action(&mut self, action: crate::remote::Action) {
         use crate::remote::Action;
@@ -2140,7 +2159,8 @@ impl Tab {
         if !line.contains('\n') {
             if self.screen_lines.is_some() {
                 self.send_bytes(line.as_bytes());
-                self.after(Duration::from_millis(20), Scheduled::Send(b"\r".to_vec()));
+                let delay = self.enter_delay();
+                self.after(delay, Scheduled::Send(b"\r".to_vec()));
             } else {
                 self.submit_text(line);
             }
@@ -2152,7 +2172,8 @@ impl Tab {
             Some(command) => self.submit_text(&command),
             None => {
                 self.paste_to_program(line);
-                self.after(Duration::from_millis(20), Scheduled::Send(b"\r".to_vec()));
+                let delay = self.enter_delay();
+                self.after(delay, Scheduled::Send(b"\r".to_vec()));
             }
         }
     }
@@ -2205,6 +2226,15 @@ impl Tab {
         };
         keys::encode_special(code, key.shift, key.alt, key.ctrl, self.session.application_cursor_keys())
     }
+}
+
+/// How long the Enter after a typed line waits behind its text. At the shell's own prompt a
+/// moment is enough. A program gets longer: many tell a paste from typing by timing --
+/// on Windows a console program cannot count on bracketed paste, so Codex, for one, takes
+/// characters arriving together as a paste and an Enter that follows within about a tenth
+/// of a second as a new line inside it, not as "send". No hand types an Enter that fast.
+pub(crate) fn enter_delay(program_has_input: bool) -> Duration {
+    Duration::from_millis(if program_has_input { 150 } else { 20 })
 }
 
 fn utf16_to_byte(text: &str, units: usize) -> usize {
@@ -2261,7 +2291,7 @@ fn leading_spaces(line: &str) -> usize {
 
 /// Of the lines a menu redrew, the one now selected: the one that gained the marker, or,
 /// when two lines traded places, the one that moved left (a marker took its padding).
-fn selected_item(edits: &[crate::transcript::Edit]) -> Option<String> {
+pub(crate) fn selected_item(edits: &[crate::transcript::Edit]) -> Option<String> {
     let gained = edits.iter().find(|e| selection_marker(&e.text).is_some() && selection_marker(&e.old) != selection_marker(&e.text));
     let moved = || {
         if edits.len() != 2 {
@@ -2288,7 +2318,7 @@ fn is_echo(line: &str, command: &str) -> bool {
     }
     let Some(prompt) = text.strip_suffix(command) else { return false };
     let Some(prompt) = prompt.strip_suffix(' ') else { return false };
-    matches!(prompt.chars().last(), Some('%' | '$' | '#' | '>' | ':' | '\u{276f}'))
+    matches!(prompt.chars().last(), Some('%' | '$' | '#' | '>' | ':' | '\u{276f}' | '\u{203a}' | '\u{00bb}'))
 }
 
 /// The token the caret sits at the end of: the word a completion just produced.

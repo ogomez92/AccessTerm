@@ -11,8 +11,15 @@ use crate::session::{Session, SessionEvent, TerminalUpdate};
 pub struct ReplaySink {
     pub announced: Vec<String>,
     pub live_text: String,
+    /// Up or Down just went to the program: its next redraw says which item is selected,
+    /// as the app's command line expects after an arrow.
+    pub expecting_selection: bool,
+    /// A line's text has gone and its Enter has not: what the program shows meanwhile is not
+    /// said, as in the app.
+    pub enter_pending: bool,
     news: LineNews,
     announced_live_text: String,
+    live_news: crate::announcer::LiveNews,
     narrator: ScreenNarrator,
 }
 
@@ -44,18 +51,51 @@ impl ReplaySink {
         self.live_text = update.live_text.clone();
         let already = self.announced_live_text.clone();
         let mut lines = self.news.news(update);
+        if std::env::var_os("ACCESSTERM_DRIVE_DEBUG").is_some() {
+            for edit in &update.edits {
+                self.announced.push(format!("    [edit {}: {:?} -> {:?}]", edit.line, edit.old, edit.text));
+            }
+            for (i, text) in update.new_lines.iter().enumerate() {
+                self.announced.push(format!("    [new {}: {:?}]", update.first_new_line + i, text));
+            }
+        }
         if !already.is_empty() {
             lines.retain(|l| trim_ws(l) != already);
         }
+        // As the app does after an arrow: the item the redraw selected, and not the redraw.
+        let mut selected = None;
+        if self.expecting_selection && !update.edits.is_empty() {
+            self.expecting_selection = false;
+            selected = crate::tab::selected_item(&update.edits);
+            if selected.is_some() {
+                let redrawn: std::collections::HashSet<&str> = update.edits.iter().map(|e| e.text.as_str()).collect();
+                lines.retain(|l| !redrawn.contains(l.as_str()));
+            }
+        }
         // As the app does: the current line is often the last line printed, said once.
-        let question: Vec<String> =
-            self.live_question(update).into_iter().filter(|q| !lines.iter().any(|l| trim_ws(l) == trim_ws(q))).collect();
-        self.announced.extend(lines.into_iter().chain(question).map(|l| prompt_default_spoken(&l)));
+        let question: Vec<String> = self
+            .live_question(update)
+            .into_iter()
+            .filter(|q| !lines.iter().any(|l| trim_ws(l) == trim_ws(q.trim_start_matches("(live) "))))
+            .collect();
+        if let Some(item) = selected {
+            self.announced.push(format!("selected: {item}"));
+        }
+        let all: Vec<String> = lines
+            .into_iter()
+            .chain(question)
+            .map(|l| prompt_default_spoken(&if crate::settings::get().announce_colors { crate::colors::spoken(&l, update) } else { l }))
+            .collect();
+        if self.enter_pending {
+            return;
+        }
+        self.announced.extend(crate::announcer::speakable(&all));
     }
 
     fn live_question(&mut self, update: &TerminalUpdate) -> Vec<String> {
         if !update.program_is_running {
             self.announced_live_text.clear();
+            self.live_news.reset();
             return vec![];
         }
         if update.live_text_is_user_echo {
@@ -65,8 +105,8 @@ impl ReplaySink {
         if question.is_empty() || question == self.announced_live_text {
             return vec![];
         }
-        self.announced_live_text = question.clone();
-        vec![question]
+        self.announced_live_text = question;
+        self.live_news.news(&update.live_text, update.live_text_is_fallback).into_iter().map(|l| format!("(live) {l}")).collect()
     }
 }
 
@@ -122,6 +162,62 @@ pub fn run(path: &str) -> i32 {
         }
     }
     eprintln!("--- live: {}", sink.live_text);
+    0
+}
+
+/// Replays a hex log (ACCESSTERM_HEXLOG, or the one `--drive` writes beside its raw log)
+/// with its timing: what arrived within 30 ms of the first bytes of a batch is one update,
+/// as the app coalesces them. Prints what would be spoken and the transcript.
+pub fn run_timed(path: &str) -> i32 {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        eprintln!("cannot read {path}");
+        return 1;
+    };
+    let mut session = Session::new(160, 50);
+    let mut sink = ReplaySink::default();
+    let mut batch_start: Option<i64> = None;
+    // A second look the session asked for (see Session::drop_blank_tail), and when.
+    let mut look_at: Option<i64> = None;
+    for line in text.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(at), Some(tag), Some(count)) = (fields.next(), fields.next(), fields.next()) else { continue };
+        if tag != "RX" {
+            continue;
+        }
+        let Ok(at) = at.parse::<i64>() else { continue };
+        let count: usize = count.trim_matches(|c| c == '[' || c == ']').parse().unwrap_or(0);
+        let bytes: Vec<u8> = fields.take(count).filter_map(|h| u8::from_str_radix(h, 16).ok()).collect();
+        if let Some(start) = batch_start.filter(|start| at - start >= 30) {
+            session.update_due = None;
+            session.publish_update(false);
+            sink.take(&mut session);
+            batch_start = None;
+            look_at = session.update_due.take().map(|_| start + 30 + 150);
+        }
+        if batch_start.is_none() && look_at.is_some_and(|due| at >= due) {
+            look_at = None;
+            session.publish_update(false);
+            sink.take(&mut session);
+            session.update_due = None;
+        }
+        batch_start.get_or_insert(at);
+        session.data_received(&bytes);
+        session.events.retain(|e| !matches!(e, SessionEvent::Update(_)));
+        sink.take(&mut session);
+    }
+    for _ in 0..2 {
+        session.update_due = None;
+        session.publish_update(false);
+        sink.take(&mut session);
+    }
+    println!("--- spoken ---");
+    for line in &sink.announced {
+        println!("{line}");
+    }
+    println!("--- transcript ---");
+    for (i, line) in session.transcript.lines.iter().enumerate() {
+        println!("{i:4} {line}");
+    }
     0
 }
 

@@ -131,7 +131,11 @@ shell and to programs.
 
 - **Enter** sends the line. The text and the Enter are sent as two separate writes: programs
   tell typing from pasting by how much arrives at once, and Claude Code treats anything over
-  about sixty characters as a paste.
+  about sixty characters as a paste. While a program is running, the Enter follows the text
+  after 150 milliseconds rather than at once: some programs (Codex, for one) take characters
+  that arrive together as a paste and an Enter close behind them as a new line inside it,
+  not as "send". What the program shows in that moment -- your text in its input box, the
+  suggestions it offers for it -- is not spoken.
 - **Up and Down** bring back earlier commands onto the command line, where they are read out
   and can be edited before Enter. History comes from PowerShell's own history file plus what
   you run here; past the newest entry you get back what you were typing. While a program is
@@ -145,9 +149,13 @@ shell and to programs.
   while it has text, so you can review what you typed. On an empty command line, when the
   program running reads single keys, they go to that program: a setting that Left and Right
   change (Claude Code's effort level), or the line a remote shell holds after Tab.
-- **Ctrl+C** copies when text is selected, and otherwise sends Control-C (interrupt). **Ctrl+D**
-  and **Ctrl+L** go to the shell; **Ctrl+Z** on an empty line sends Control-Z (end of input on
-  Windows), and otherwise undoes. **Escape** and **Shift+Tab** go to the program (Escape
+- **Ctrl+C** copies when text is selected, and otherwise sends Control-C (interrupt). **Ctrl+Z**
+  on an empty line sends Control-Z (end of input on Windows), and otherwise undoes. **Ctrl+A**
+  selects the line, and goes to the program when it is empty; **Ctrl+X** cuts when text is
+  selected, and otherwise goes to the program. **Every other Ctrl+letter** (Ctrl+S, Ctrl+D,
+  Ctrl+L, Ctrl+R...) **and the function keys** go to the program or shell, after anything you
+  typed. So do **Shift+Enter, Ctrl+Enter and Ctrl+Shift+Enter**, as themselves: in many
+  programs, and at PowerShell's prompt, they start a new line. F10 opens the menus, and a key given to an AccessTerm command stays with it. **Escape** and **Shift+Tab** go to the program (Escape
   interrupts Claude Code; Shift+Tab cycles its modes).
 - **Number keys** go straight to a program that reads single keys. A "press 1 to 5" menu,
   `choice`, or a Claude Code question waits for one key, not a line, so a digit typed on an
@@ -180,6 +188,19 @@ move the cursor back up over it, and print it again with a word changed. Every l
 transcript remembers which screen rows it was built from, and when a program redraws those
 rows, the line is rewritten in place. A streamed reply reads as one line that grows, rather
 than one copy per frame.
+
+Programs that draw their own interface on the normal screen -- Codex, Claude Code, Gemini,
+anything built on Ink, Ratatui or Bubble Tea -- read the same way: what they print above their
+input box becomes the transcript, in order, and their input box, menus and status lines are
+the last lines, rewritten as they change. Windows' pseudo console sends every row such a
+program fills out to the edge as if it ran on into the next one; a row is only joined to the
+next when it really ends in text at the edge, so each menu item, rule and status line is a
+line of its own, and the padding after it goes. While a program has hidden the cursor (a menu
+or a dialog is up), everything it drew is read, and nothing below it. Lines under the cursor
+that were drawn earlier keep saying what the screen says, so a menu that closed leaves blank
+lines, not its old items -- and blank lines at the very end of the transcript, below the line
+you are on, go once they have stayed blank for a moment, so the transcript ends where the
+screen's text does. Blank lines a program prints between its messages stay, as on screen.
 
 Clearing the screen (cls, Clear-Host, Ctrl+L) does not clear the transcript: it is a record,
 not a screen. Lines already there keep their text, and what comes next starts new lines.
@@ -232,13 +253,25 @@ Code session, or on the prompt just after one.
 - Once you answer a program's question, it is not repeated when it becomes a line with your
   answer after it.
 - A line is only spoken when it says something new: blank lines are skipped, and a line
-  redrawn with the same text is not repeated.
+  redrawn with the same text is not repeated. Neither is a line that only moved down the
+  screen because a program printed above it, nor one where only numbers or a spinner changed
+  -- a timer ticking, a percentage rising -- until its words change ("Working (5s)" is said
+  once; "Worked for 8s" is news). Lines that are nothing but drawing (a rule across the
+  screen, the border of a box) are not spoken.
+- A line that grows as a reply streams in says only what it added, from the start of the
+  word that was cut off, so each word is heard once and whole.
+- What a program shows under the line the cursor is on -- the hints and status under an input
+  box -- is said once while the program runs, and again only when its words change.
 - When a command finishes, the new prompt is spoken, so a command that prints nothing still
   tells you where it left you: after `cd downloads` you hear "PS C:\Users\you\Downloads>".
   It is said once, when the shell has finished drawing it, and what you type after it is not.
   File > Settings > General > Speak the prompt turns this off.
 - Your own command coming back is not spoken: the shell prints what you typed, and you typed
   it a moment ago. It is in the transcript, and Alt+Up still speaks it.
+- Terminal > Announce Colors (off by default) names colours where they change in new output:
+  "(red) error: (normal) no such file", "(white on red) FAIL". Each line starts from the
+  normal colour, so a line with no colour named has none. Full-screen programs, and what is
+  still being written on the cursor's line, are read without them.
 - A line that does not end in punctuation is spoken with a period after it, so lines are heard
   as lines rather than run together: "On branch main. Your branch is up to date." rather than
   "On branch main Your branch is up to date". The transcript itself is left as printed. File >
@@ -338,6 +371,10 @@ your screen reader reads in browse mode, the way the NVDA add-on Termview does:
   with: add your own, such as "error" at level 2 so `2` goes through the errors, or a regular
   expression `^claude:` so each of Claude's replies in a Claude Code session is one. The
   elements list (NVDA+F7) lists every heading.
+- File > Settings > Output Review can put a separator before each colour change (off by
+  default), so S in NVDA jumps to where a run of red or green lines starts and ends. A line
+  counts as the first colour in it, and lines are never split; commands do not count. The
+  remote access page follows the same setting.
 - Web and email addresses are links; Enter opens them in your browser or mail program.
 - Progress bars, spinners and the borders of tables and boxes are taken out, and a line that
   was nothing but drawing is left out.
@@ -368,7 +405,7 @@ File > Settings > Output Review has Termview's other options too:
   column of `ls` and `dir`, and times such as `[22:11:03]` -- so each line is read as its
   message. What only looks like a time stays: `1:30` alone, version numbers, IP addresses, and
   dates inside a name such as `build-2026-09-02.log`.
-- **Keep blank lines** (on).
+- **Keep blank lines** (on): a run of blank lines shows as one. Off, there are none.
 - **Show line numbers** (off): each line starts with its number on the page.
 - **Keep only the most recent lines** (0, for all): when set, the oldest lines are left out,
   and the summary says so.
@@ -419,22 +456,22 @@ mode), GH_ACCESSIBLE_PROMPTER=1, GH_ACCESSIBLE_COLORS=1 and GH_SPINNER_DISABLED=
 CLI), TERM_PROGRAM=AccessTerm and COLORTERM=truecolor.
 
 Terminal > Shell chooses the shell for new tabs and windows: PowerShell 7 if it is installed
-(the default), Windows PowerShell, Command Prompt, or WSL. Terminal > Show Colors turns the
-colours programs ask for on and off; they are decoration only and never change what is read.
+(the default), Windows PowerShell, Command Prompt, or WSL. Colours are not drawn;
+they can be spoken instead (see "What gets spoken").
 
 ## Settings
 
 File > Settings (Ctrl+,) holds every remembered setting, in tabs; Ctrl+Tab and Ctrl+Shift+Tab
 move between them. Nothing changes until OK.
 
-- **General**: the shell for new tabs, where new tabs and windows start (home, the current tab's folder, or a folder you choose), the bell's sound (each plays as you arrow to it), vi-style editing, colours, reading only the selected item
+- **General**: the shell for new tabs, where new tabs and windows start (home, the current tab's folder, or a folder you choose), the bell's sound (each plays as you arrow to it), vi-style editing, announcing colours, reading only the selected item
   in a program's menu, speaking the prompt, adding a period to spoken lines, trimming the
   transcript when it passes a number of characters, and sending number keys straight to
   programs that read single keys.
 - **Full-Screen Programs**: tracking the cursor, processing symbols inside AccessTerm, the bell, indentation,
   and counting repeated symbols.
 - **Output Review**: the heading level of commands, and of turns inside a command (each can be
-  Off), marking where each command and turn starts and ends, removing line drawing and dates, blank lines, line numbers, and how many lines to keep.
+  Off), marking where each command and turn starts and ends, a separator before each colour change, removing line drawing and dates, blank lines, line numbers, and how many lines to keep.
 - **Review Keywords**: the keywords that make lines headings. Add, Edit (or Enter on one),
   Remove, Import and Export. Import opens NVDA's settings folder, where
   Termview keeps termview-keywords.json, and reads that file or any exported one; it then asks
@@ -475,7 +512,14 @@ first: Windows will not replace a running program.
 - ACCESSTERM_LOG=<file> appends every byte read from the terminal to that file, exactly as it
   arrived; ACCESSTERM_HEXLOG=<file> (or <log>.hex) records both directions in hex, with times.
 - ACCESSTERM_SPEECH_LOG=<file> writes announcements to that file instead of speaking them.
-- `accessterm --replay <file>` runs a raw log through the transcript and prints the result.
+- `accessterm --replay <file>` runs a raw log through the transcript and prints the result;
+  `accessterm --replay-timed <hexlog>` replays a hex log with its timing, as the app would have
+  gathered it into updates, and prints what would have been spoken and the transcript.
+- `accessterm --drive <script>` runs your shell without a window and types what a script says
+  into it -- `line <text>`, `type <text>`, `key <name> [count]`, `raw <text with \e \r \xNN>`,
+  `wait <ms>`, `until <ms> <text>`, `dump [label]`, `log <file>` -- printing the screen, the
+  transcript changes and what would have been spoken at each `dump`. ACCESSTERM_DRIVE_DEBUG=1
+  adds every line rewritten or added. How a misbehaving program is watched step by step.
 - `accessterm --selftest` runs your shell through the whole pipeline without a window, types a
   few commands into it, and prints the transcript, the command blocks and what would be said.
 - ACCESSTERM_SELFTEST_SETTINGS=<file> opens File > Settings, writes every control on every tab

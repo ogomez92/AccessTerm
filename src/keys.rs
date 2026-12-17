@@ -52,6 +52,13 @@ pub fn encode_special(code: i32, shift: bool, alt: bool, ctrl: bool, app_cursor:
                 csi_tilde([15, 17, 18, 19, 20, 21, 23, 24][n - 4], m)
             }
         }
+        // VT has no Enter with Ctrl or Shift, so it goes as the key event itself, down and up
+        // (ConPTY's win32-input-mode: key, scan code, character, down, modifiers, count).
+        WXK_RETURN | WXK_NUMPAD_ENTER if ctrl || shift => {
+            let character = if ctrl && !shift { 10 } else { 13 };
+            let modifiers = 0x10 * shift as u8 + 0x08 * ctrl as u8 + 0x02 * alt as u8;
+            format!("\x1b[13;28;{character};1;{modifiers};1_\x1b[13;28;{character};0;{modifiers};1_").into_bytes()
+        }
         WXK_RETURN | WXK_NUMPAD_ENTER => {
             if alt { vec![0x1b, b'\r'] } else { vec![b'\r'] }
         }
@@ -74,6 +81,30 @@ pub fn encode_special(code: i32, shift: bool, alt: bool, ctrl: bool, app_cursor:
         _ => return None,
     };
     Some(bytes)
+}
+
+/// The bytes for a key pressed on the command line that the edit field has no use for, so it
+/// belongs to the program or shell: the function keys and the control chords. None for keys
+/// that edit the line here. `has_text` and `has_selection` are about the command line: Ctrl+A
+/// selects and Ctrl+Z undoes what is there, and Ctrl+C and Ctrl+X take what is selected.
+/// F10 and everything with Alt stay with Windows, for the menus and Alt+F4.
+pub fn encode_from_command_line(code: i32, shift: bool, alt: bool, ctrl: bool, has_text: bool, has_selection: bool) -> Option<Vec<u8>> {
+    if alt {
+        return None;
+    }
+    if (WXK_F1..=WXK_F12).contains(&code) && code != WXK_F10 {
+        return encode_special(code, shift, alt, ctrl, false);
+    }
+    if !ctrl || shift {
+        return None;
+    }
+    match u8::try_from(code).ok()? {
+        b'A' | b'Z' if has_text => None,
+        b'C' | b'X' if has_selection => None,
+        c @ (b'A'..=b'Z' | b'[' | b'\\' | b']') => Some(vec![c - b'@']),
+        b' ' | b'2' | b'@' | b'6' | b'^' | b'-' | b'_' | b'/' => encode_special(code, shift, alt, ctrl, false),
+        _ => None,
+    }
 }
 
 /// A character the keyboard produced. Alt on its own is Meta (ESC, then the character):
@@ -100,8 +131,31 @@ mod tests {
         assert_eq!(encode_special(WXK_RIGHT, false, false, true, true).unwrap(), b"\x1b[1;5C");
         assert_eq!(encode_special(WXK_F5, false, false, false, false).unwrap(), b"\x1b[15~");
         assert_eq!(encode_special(WXK_F2, false, false, false, false).unwrap(), b"\x1bOQ");
+        assert_eq!(encode_special(WXK_RETURN, false, false, false, false).unwrap(), b"\r");
+        assert_eq!(encode_special(WXK_RETURN, true, false, true, false).unwrap(), b"\x1b[13;28;13;1;24;1_\x1b[13;28;13;0;24;1_");
         assert_eq!(encode_special(WXK_TAB, true, false, false, false).unwrap(), b"\x1b[Z");
         assert_eq!(encode_char('u', true, false), b"\x1bu");
         assert_eq!(encode_char('@', true, true), b"@");
+    }
+
+    #[test]
+    fn command_line_passes_on_what_it_has_no_use_for() {
+        let ctrl = |c: char, text, selection| encode_from_command_line(c as i32, false, false, true, text, selection);
+        assert_eq!(ctrl('X', true, false).unwrap(), [0x18]);
+        assert_eq!(ctrl('S', false, false).unwrap(), [0x13]);
+        assert_eq!(ctrl('\\', false, false).unwrap(), [0x1c]);
+        assert_eq!(ctrl('X', true, true), None);
+        assert_eq!(ctrl('C', true, true), None);
+        assert_eq!(ctrl('A', true, false), None);
+        assert_eq!(ctrl('A', false, false).unwrap(), [0x01]);
+        assert_eq!(ctrl('Z', true, false), None);
+        assert_eq!(encode_from_command_line(WXK_F2, false, false, false, true, false).unwrap(), b"\x1bOQ");
+        assert_eq!(encode_from_command_line(WXK_F10, false, false, false, false, false), None);
+        assert_eq!(encode_from_command_line(WXK_F4, false, true, false, false, false), None);
+        // Typing, AltGr and moving by word stay here.
+        assert_eq!(encode_from_command_line('X' as i32, false, false, false, false, false), None);
+        assert_eq!(encode_from_command_line('2' as i32, false, true, true, false, false), None);
+        assert_eq!(encode_from_command_line(WXK_LEFT, false, false, true, true, false), None);
+        assert_eq!(encode_from_command_line(WXK_BACK, false, false, true, true, false), None);
     }
 }

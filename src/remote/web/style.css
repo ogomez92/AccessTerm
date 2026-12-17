@@ -100,7 +100,8 @@ main { flex: 4 1 30rem; min-width: 0; }
   overflow-wrap: anywhere;
 }
 .output .line { margin: 0; min-height: 1.3em; font: inherit; }
-.output h3.line { font-weight: 700; border-top: 1px solid var(--line); padding-top: 0.2rem; margin-top: 0.3rem; }
+.output h1.line { font-weight: 700; border-top: 1px solid var(--line); padding-top: 0.2rem; margin-top: 0.3rem; }
+.output :is(h2, h3, h4, h5, h6).line { font-weight: 700; }
 .output .row { white-space: pre; min-height: 1.3em; }
 #screen { white-space: pre; overflow-x: auto; }
 #command-form { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: flex-end; margin-top: 0.5rem; }

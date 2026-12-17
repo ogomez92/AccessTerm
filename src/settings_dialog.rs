@@ -29,7 +29,6 @@ pub const REPEAT_CHOICES: [usize; 8] = [0, 3, 4, 5, 6, 8, 10, 16];
 
 /// What changed, for what the windows have to redo.
 pub struct Changes {
-    pub colors: bool,
     pub track_cursor: bool,
     pub keys: bool,
 }
@@ -155,7 +154,7 @@ pub fn run(parent: &Frame) -> Option<Changes> {
     });
     let vi = CheckBox::builder(&general).with_label("&Vi-style command line editing").with_value(s.vi_command_line).build();
     sizer.add(&vi, 0, SizerFlag::All, 6);
-    let colors = CheckBox::builder(&general).with_label("Show co&lors").with_value(s.show_colors).build();
+    let colors = CheckBox::builder(&general).with_label("Announce co&lors in new output").with_value(s.announce_colors).build();
     sizer.add(&colors, 0, SizerFlag::All, 6);
     let track_selection = CheckBox::builder(&general)
         .with_label("Read only the selected &item when moving through a program's menu")
@@ -236,6 +235,11 @@ pub fn run(parent: &Frame) -> Option<Changes> {
         .with_value(s.review_mark_sections)
         .build();
     sizer.add(&mark_sections, 0, SizerFlag::All, 6);
+    let separate_colors = CheckBox::builder(&output)
+        .with_label("Put a &separator before each color change")
+        .with_value(s.review_separate_colors)
+        .build();
+    sizer.add(&separate_colors, 0, SizerFlag::All, 6);
     let note = StaticText::builder(&output).with_label("Lines that match a keyword are headings too: see Review Keywords.").build();
     sizer.add(&note, 0, SizerFlag::All, 6);
     let strip_drawing = CheckBox::builder(&output)
@@ -317,7 +321,6 @@ pub fn run(parent: &Frame) -> Option<Changes> {
             .map(|(c, shortcut)| (c.name.to_string(), shortcut.clone()))
             .collect();
         let changes = Changes {
-            colors: colors.get_value() != s.show_colors,
             track_cursor: track_cursor.get_value() != s.track_cursor,
             keys: overrides != s.key_bindings,
         };
@@ -335,7 +338,7 @@ pub fn run(parent: &Frame) -> Option<Changes> {
                 n.bell_sound = value.clone();
             }
             n.vi_command_line = vi.get_value();
-            n.show_colors = colors.get_value();
+            n.announce_colors = colors.get_value();
             n.track_selection = track_selection.get_value();
             n.speak_prompt = speak_prompt.get_value();
             n.add_periods = add_periods.get_value();
@@ -359,6 +362,7 @@ pub fn run(parent: &Frame) -> Option<Changes> {
             n.review_command_level = command_level.get_selection().unwrap_or(1).min(6) as u8;
             n.review_turn_level = turn_level.get_selection().unwrap_or(1).min(6) as u8;
             n.review_mark_sections = mark_sections.get_value();
+            n.review_separate_colors = separate_colors.get_value();
             n.review_strip_drawing = strip_drawing.get_value();
             n.review_keep_blank_lines = blank_lines.get_value();
             n.review_strip_timestamps = strip_timestamps.get_value();

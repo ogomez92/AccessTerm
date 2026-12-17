@@ -24,8 +24,8 @@ pub enum TermColor {
     Rgb(u8, u8, u8),
 }
 
-/// A run of characters in one transcript line sharing one visual style. Decoration only: the
-/// text is the record, and nothing that is spoken, copied or searched depends on a run.
+/// A run of characters in one transcript line sharing one visual style. Only speech uses
+/// it, to name colours (see colors.rs): the text is the record.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StyleRun {
     /// UTF-16 offset and length within the line.
@@ -72,6 +72,10 @@ pub struct TerminalUpdate {
     /// and no command has run from yet. Without command markers, the cursor's line when it
     /// first appears.
     pub prompt_line: Option<usize>,
+    /// Blank lines at the end went (see `drop_blank_tail`): the first line that went, and
+    /// where it started in the text. A mirror applies the edits and the new lines first,
+    /// then cuts its text there.
+    pub truncated: Option<(usize, usize)>,
 }
 
 /// One command, its output and how it ended, as marked by OSC 133, in transcript lines.
@@ -167,6 +171,9 @@ pub struct Session {
     /// Set when the screen has been wiped and nothing has been drawn on it since: its blank
     /// rows are not lines, wherever the cursor was left.
     wiped: bool,
+    /// Where a run of blank lines at the end of the transcript began at the last update: one
+    /// still there at the next update goes (see `drop_blank_tail`).
+    blank_tail: Option<usize>,
     /// When the coalesced update is due; None when none is scheduled.
     pub update_due: Option<Instant>,
     pub is_running: bool,
@@ -219,6 +226,7 @@ impl Session {
             just_finished: Vec::new(),
             user_echo_lines: HashSet::new(),
             wiped: false,
+            blank_tail: None,
             update_due: None,
             is_running: true,
             directory: None,
@@ -266,6 +274,14 @@ impl Session {
     #[allow(dead_code)]
     pub fn is_alternate(&self) -> bool {
         self.terminal.is_alternate()
+    }
+
+    /// Diagnostic: the screen as it stands, one string per row, and the cursor (column, row).
+    pub fn screen_dump(&self) -> (Vec<String>, usize, usize) {
+        let rows = (0..self.rows)
+            .map(|r| self.terminal.screen_line(r).map(|l| l.text(true, None, self.cols)).unwrap_or_default())
+            .collect();
+        (rows, self.terminal.cursor_x(), self.terminal.cursor_y())
     }
 
     // -- Bytes in -------------------------------------------------------------------------
@@ -539,6 +555,7 @@ impl Session {
         self.transcript = Transcript::default();
         self.line_rows.clear();
         self.row_to_line.clear();
+        self.blank_tail = None;
         self.pending_anchors.clear();
         self.raw_turns.clear();
         self.user_echo_lines.clear();
@@ -570,7 +587,9 @@ impl Session {
             return 0;
         }
         let removed = self.transcript.offsets.get(first).copied().unwrap_or(self.transcript.length);
+        self.blank_tail = None;
         self.transcript.lines.drain(..first);
+        self.transcript.colors.drain(..first);
         self.transcript.offsets.drain(..first);
         for offset in &mut self.transcript.offsets {
             *offset -= removed;
@@ -880,22 +899,34 @@ impl Session {
             }
         }
 
+        let screen_end = screen_top + self.rows;
+        // A program that hid the cursor (a menu, a dialog, a frame it is drawing) leaves it
+        // wherever its last write happened to end -- ConPTY parks it at the edge of the last
+        // row it painted -- so where it is says nothing about where the output ends. What is
+        // drawn is read, all of it, and the blank rows under it are not.
+        let cursor_hidden = !before_wipe && !self.terminal.grid.cursor_visible;
         let mut read_end = abs_cursor;
-        if before_wipe {
-            let bottom = screen_top + self.rows;
-            while read_end < bottom && !trim_ws(&self.row_text(read_end)).is_empty() {
+        if cursor_hidden {
+            read_end = (screen_top..screen_end).rev().find(|&r| !trim_ws(&self.row_text(r)).is_empty()).map_or(screen_top, |r| r + 1);
+            while read_end < screen_end && self.is_wrapped(read_end) {
                 read_end += 1;
             }
-        }
-        while read_end > read_from && self.is_wrapped(read_end) {
-            read_end -= 1;
+        } else {
+            if before_wipe {
+                while read_end < screen_end && !trim_ws(&self.row_text(read_end)).is_empty() {
+                    read_end += 1;
+                }
+            }
+            while read_end > read_from && self.is_wrapped(read_end) {
+                read_end -= 1;
+            }
         }
         // The line the cursor is on -- the prompt, a question, a line still being printed -- is
         // in the transcript too, as its last line, rewritten in place as it changes (the command
         // typed after the prompt, say). So the transcript ends with what the screen ends with,
         // and arrowing to the end reaches the prompt.
         let mut cursor_group: Option<usize> = None;
-        if !before_wipe {
+        if !before_wipe && !cursor_hidden {
             let mut start = abs_cursor;
             while start > screen_top && self.is_wrapped(start) {
                 start -= 1;
@@ -907,6 +938,23 @@ impl Session {
                     read_end = abs_cursor + 1;
                 }
             }
+        }
+        if cursor_group.is_none() {
+            // Blank rows at the bottom of what was printed are not lines until something is
+            // printed after them: the cursor resting on an empty row, under a frame that ends
+            // in blank rows, has not reached anything yet.
+            while read_end > read_from
+                && !self.row_to_line.contains_key(&(read_end - 1))
+                && trim_ws(&self.row_text(read_end - 1)).is_empty()
+            {
+                read_end -= 1;
+            }
+        }
+        // Rows below that are lines already are kept up to date wherever the cursor is, so a
+        // menu that closed under it, or a frame drawn again shorter, leaves nothing stale
+        // behind: those lines say what the screen says now, blank if it is blank.
+        while read_end < screen_end && self.row_to_line.contains_key(&read_end) {
+            read_end += 1;
         }
 
         let mut new_lines = Vec::new();
@@ -932,9 +980,13 @@ impl Session {
                 end += 1;
             }
             let group = row..end;
+            let color = crate::colors::of_line(&text, &styles);
 
+            // A row is read into the line it started before. A row that used to be the second
+            // half of another line (that line has just been read without it) is a line of its
+            // own now, and must not overwrite the one it was part of.
             let line = match self.row_to_line.get(&row) {
-                Some(&existing) if existing < self.line_rows.len() => {
+                Some(&existing) if existing < self.line_rows.len() && self.line_rows[existing].start == row => {
                     if let Some(edit) = self.transcript.revise(existing, &text) {
                         edits.push(edit);
                         edit_styles.push(styles);
@@ -949,10 +1001,22 @@ impl Session {
                     line
                 }
             };
+            self.transcript.colors[line] = color;
             if self.line_rows[line] != group {
                 self.line_rows[line] = group.clone();
             }
-            for r in group {
+            for r in group.clone() {
+                // A row that started a line of its own and now carries on this one: that line
+                // would only repeat the end of this one, so it is emptied and let go.
+                if let Some(&other) = self.row_to_line.get(&r) {
+                    if r != group.start && other != line && self.line_rows.get(other).is_some_and(|rows| rows.start == r) {
+                        if let Some(edit) = self.transcript.revise(other, "") {
+                            edits.push(edit);
+                            edit_styles.push(vec![]);
+                        }
+                        self.line_rows[other] = 0..0;
+                    }
+                }
                 self.row_to_line.insert(r, line);
             }
             self.resolve_anchors(row, line);
@@ -966,7 +1030,7 @@ impl Session {
         // The cursor's line is not settled until the cursor leaves it: reading starts there
         // again next time, even if the screen has scrolled it out of view meanwhile.
         let settled = match cursor_group {
-            Some(start) if read_end == abs_cursor + 1 => start,
+            Some(start) if read_end > abs_cursor => start,
             _ => read_end,
         };
         if settled > self.extent_row {
@@ -974,13 +1038,17 @@ impl Session {
         }
         self.pending_anchors.retain(|&row, _| row >= trimmed);
 
-        // Live region: from the start of the cursor's line group to the bottom of the screen.
+        // Live region: from the start of the cursor's line group down, up to the bottom of the
+        // screen or to rows that are lines already.
         let mut live: Vec<String> = Vec::new();
-        let screen_end = screen_top + self.rows;
         let live_start = cursor_group.unwrap_or(read_end);
         if live_start < screen_end {
             for row in live_start..screen_end {
                 if self.terminal.scroll_invariant_line(row).is_none() {
+                    break;
+                }
+                let in_cursor_group = cursor_group.is_some_and(|start| (start..=abs_cursor).contains(&row));
+                if !in_cursor_group && self.row_to_line.contains_key(&row) && !(self.is_wrapped(row) && !live.is_empty()) {
                     break;
                 }
                 let text = self.row_text(row);
@@ -1019,6 +1087,9 @@ impl Session {
             .filter_map(|i| self.raw_blocks.get(i).and_then(|b| self.published(b)))
             .collect();
 
+        let cursor_line = cursor_group.and_then(|row| self.row_to_line.get(&row).copied());
+        let prompt_line = self.prompt_line(cursor_group, first_new_line);
+        let truncated = self.drop_blank_tail(cursor_line);
         let user_echo_lines = self.user_echo_lines.intersection(&touched).copied().collect();
         let program_is_running = self.program_is_running();
         self.events.push(SessionEvent::Update(TerminalUpdate {
@@ -1035,9 +1106,72 @@ impl Session {
             user_echo_lines,
             live_text_is_user_echo: live_is_echo,
             live_text_is_fallback: live_is_fallback,
-            cursor_line: cursor_group.and_then(|row| self.row_to_line.get(&row).copied()),
-            prompt_line: self.prompt_line(cursor_group, first_new_line),
+            cursor_line,
+            prompt_line,
+            truncated,
         }));
+    }
+
+    /// Blank lines at the very end of the transcript, under the cursor's line -- rows a menu,
+    /// a list of suggestions or a frame left empty under the last thing on the screen -- are
+    /// not kept: the transcript ends with its last line that says something, or the line you
+    /// are on. A run of them goes once it is still there at the next update, so a program
+    /// that erases its frame and draws it again is never caught in between; another look is
+    /// due in a moment, in case nothing else arrives. The rows they were read from are let
+    /// go, and read afresh, as new lines, if anything is drawn on them again.
+    fn drop_blank_tail(&mut self, cursor_line: Option<usize>) -> Option<(usize, usize)> {
+        let count = self.transcript.count();
+        let floor = cursor_line.map_or(0, |line| line + 1);
+        let mut start = count;
+        while start > floor && trim_ws(&self.transcript.lines[start - 1]).is_empty() {
+            start -= 1;
+        }
+        if start == count {
+            self.blank_tail = None;
+            return None;
+        }
+        if self.blank_tail != Some(start) {
+            self.blank_tail = Some(start);
+            if self.update_due.is_none() {
+                self.update_due = Some(Instant::now() + Duration::from_millis(150));
+            }
+            return None;
+        }
+        self.blank_tail = None;
+        Some(self.truncate_lines(start))
+    }
+
+    /// Takes away lines `start` and on from the end of the transcript, and the rows they were
+    /// built from with them. Returns `start` and where it began in the text.
+    fn truncate_lines(&mut self, start: usize) -> (usize, usize) {
+        let offset = self.transcript.offsets.get(start).copied().unwrap_or(self.transcript.length);
+        let first_row = self.line_rows[start..].iter().filter(|rows| !rows.is_empty()).map(|rows| rows.start).min();
+        self.transcript.lines.truncate(start);
+        self.transcript.colors.truncate(start);
+        self.transcript.offsets.truncate(start);
+        self.transcript.length = offset;
+        self.line_rows.truncate(start);
+        self.row_to_line.retain(|_, line| *line < start);
+        if let Some(row) = first_row {
+            self.extent_row = self.extent_row.min(row);
+        }
+        self.user_echo_lines.retain(|&line| line < start);
+        let clamp = |line: &mut Option<usize>| {
+            if let Some(l) = line {
+                *l = (*l).min(start);
+            }
+        };
+        for block in &mut self.raw_blocks {
+            clamp(&mut block.prompt_line);
+            clamp(&mut block.command_line);
+            clamp(&mut block.output_start);
+            clamp(&mut block.output_end);
+        }
+        for turn in &mut self.raw_turns {
+            turn.command_line = turn.command_line.min(start);
+            clamp(&mut turn.output_end);
+        }
+        (start, offset)
     }
 
     fn prompt_line(&self, cursor_group: Option<usize>, first_new_line: usize) -> Option<usize> {
@@ -1056,9 +1190,9 @@ impl Session {
         let mut wrapped = Vec::with_capacity(rows);
         for r in 0..rows {
             let Some(line) = self.terminal.screen_line(r) else { break };
-            let continues = r + 1 < rows && self.terminal.screen_line(r + 1).is_some_and(|l| l.wrapped);
+            let continues = r + 1 < rows && self.terminal.screen_row_continues(r + 1);
             screen.push(line.text(!continues, None, self.cols));
-            wrapped.push(line.wrapped);
+            wrapped.push(self.terminal.screen_row_continues(r));
         }
         self.terminal.clear_update_range();
         let trimmed: Vec<String> = screen.iter().map(|row| row.trim_end_matches(' ').to_string()).collect();
@@ -1080,8 +1214,10 @@ impl Session {
         }));
     }
 
+    /// Whether a row carries on the line of the row before it: wrapped, and not merely
+    /// padded out to the edge (see `Row::continues`).
     fn is_wrapped(&self, row: usize) -> bool {
-        self.terminal.scroll_invariant_line(row).is_some_and(|l| l.wrapped)
+        self.terminal.row_continues(row)
     }
 
     /// The cursor's position in its row's text, in characters (the pad after a wide
@@ -1096,10 +1232,17 @@ impl Session {
     }
 
     /// Text of one transcript row. Trailing blanks are kept when the next row is a wrapped
-    /// continuation, because there they are real characters at the wrap point.
+    /// continuation, because there they are real characters at the wrap point. Otherwise
+    /// a run of spaces at the end is padding -- ConPTY paints a row out to the edge whenever
+    /// a program filled it, and full-screen programs fill every row they draw -- and goes; a
+    /// single space stays, as the end of a prompt ("Name: ") that the cursor waits after.
     fn row_text(&self, row: usize) -> String {
         match self.terminal.scroll_invariant_line(row) {
-            Some(line) => line.text(!self.is_wrapped(row + 1), None, self.cols),
+            Some(line) => {
+                let continued = self.is_wrapped(row + 1);
+                let text = line.text(!continued, None, self.cols);
+                if continued { text } else { without_padding(text) }
+            }
             None => String::new(),
         }
     }
@@ -1110,6 +1253,15 @@ impl Session {
             None => vec![],
         }
     }
+}
+
+/// A row's text without the padding after it: two or more spaces at the end go, all of them.
+fn without_padding(mut text: String) -> String {
+    if text.ends_with("  ") {
+        let end = text.trim_end_matches(' ').len();
+        text.truncate(end);
+    }
+    text
 }
 
 /// Where the cursor is next sent home: CSI H, or CSI 1;1H.
@@ -1391,11 +1543,138 @@ mod tests {
         let update = update.unwrap();
         assert_eq!(update.new_line_styles[0], vec![StyleRun { start: 1, len: 3, color: Some(TermColor::Ansi(1)), background: None, bold: false, underline: false }]);
     }
+
+    /// The colours of the lines stay with their lines, and follow a redraw that changes only
+    /// the colour.
+    #[test]
+    fn lines_keep_their_colour() {
+        let mut s = Session::new(40, 10);
+        feed(&mut s, b"one\r\n\x1b[31mtwo\x1b[0m\r\nthree\r\n");
+        assert_eq!(s.transcript.colors[..3], [None, Some("red".to_string()), None]);
+        feed(&mut s, b"\x1b[1;1H\x1b[32mone\x1b[0m\x1b[4;1H");
+        assert_eq!(s.transcript.colors[0].as_deref(), Some("green"));
+        s.trim_front(1);
+        assert_eq!(s.transcript.colors[0].as_deref(), Some("red"));
+        assert_eq!(s.transcript.colors.len(), s.transcript.lines.len());
+    }
 }
 
 #[cfg(test)]
 mod conpty_tests {
     use super::*;
+
+    fn feed(s: &mut Session, b: &[u8]) {
+        s.data_received(b);
+        s.update_due = None;
+        s.publish_update(false);
+    }
+
+    fn padded(text: &str, cols: usize) -> String {
+        format!("{text}{}", " ".repeat(cols - text.chars().count()))
+    }
+
+    /// ConPTY sends a row a program filled to the edge with no line break after it, so a
+    /// full-screen program's padded rows -- menu items, a rule, the row under it -- arrive
+    /// one after the other as if they were one long wrapped line. Each is a line of its own,
+    /// without the padding.
+    #[test]
+    fn padded_rows_are_lines_of_their_own() {
+        let mut s = Session::new(20, 8);
+        let rule = "\u{2500}".repeat(20);
+        let bytes = format!("{}{}{rule}{}\r\n", padded("\u{203a} 1. Alpha", 20), padded("  2. Beta", 20), padded("\u{203a} Ask", 20));
+        feed(&mut s, bytes.as_bytes());
+        assert_eq!(s.transcript.lines, vec!["\u{203a} 1. Alpha", "  2. Beta", rule.as_str(), "\u{203a} Ask"]);
+    }
+
+    /// Text that really runs into the edge is one line, wherever it breaks: in a word, or at
+    /// the space between two words.
+    #[test]
+    fn text_that_wraps_is_one_line() {
+        let mut s = Session::new(10, 5);
+        feed(&mut s, b"abcd abcd abcd\r\n0123456789abc\r\n");
+        assert_eq!(s.transcript.lines, vec!["abcd abcd abcd", "0123456789abc"]);
+    }
+
+    /// A program that hid the cursor left it wherever its last write ended -- ConPTY parks it
+    /// at the bottom right -- so what it drew is read, all of it, and the blank rows down to
+    /// the cursor are not lines. Moving the selection then rewrites two of those lines.
+    #[test]
+    fn a_hidden_cursor_marks_no_place() {
+        let mut s = Session::new(20, 10);
+        feed(&mut s, b"Pick a model\r\n\xe2\x80\xba 1. A\r\n  2. B\x1b[?25l\x1b[10;20H");
+        assert_eq!(s.transcript.lines, vec!["Pick a model", "\u{203a} 1. A", "  2. B"]);
+        s.events.clear();
+        feed(&mut s, b"\x1b[2;1H  1. A\x1b[3;1H\xe2\x80\xba 2. B\x1b[10;20H");
+        let edits: Vec<(usize, String)> = s
+            .events
+            .iter()
+            .filter_map(|e| if let SessionEvent::Update(u) = e { Some(u.edits.clone()) } else { None })
+            .flatten()
+            .map(|e| (e.line, e.text))
+            .collect();
+        assert_eq!(edits, vec![(1, "  1. A".to_string()), (2, "\u{203a} 2. B".to_string())]);
+        assert_eq!(s.transcript.count(), 3);
+    }
+
+    /// Lines below the cursor say what the screen says now: a menu that closed under the
+    /// prompt leaves blank lines, not its items, after the prompt.
+    #[test]
+    fn rows_below_the_cursor_stay_current() {
+        let mut s = Session::new(30, 8);
+        feed(&mut s, b"you: /model\r\nSelect\r\n1. A\r\n2. B\r\nPick [1-2]:\r\nhint\x1b[5;12H");
+        assert_eq!(s.transcript.lines, vec!["you: /model", "Select", "1. A", "2. B", "Pick [1-2]:"]);
+        feed(&mut s, b"\x1b[2;1H\x1b[JKept model\r\n$ ");
+        assert_eq!(s.transcript.lines, vec!["you: /model", "Kept model", "$ ", "", ""]);
+        // Still blank at the next look: the blank lines at the end go, and the rows they came
+        // from are read as new lines when something is drawn there.
+        s.update_due = None;
+        s.publish_update(false);
+        assert_eq!(s.transcript.lines, vec!["you: /model", "Kept model", "$ "]);
+        assert_eq!(s.transcript.length, "you: /model\nKept model\n$ \n".len());
+        feed(&mut s, b"\r\n1. A\r\n2. B\r\n");
+        assert_eq!(s.transcript.lines, vec!["you: /model", "Kept model", "$ ", "1. A", "2. B"]);
+    }
+
+    /// A frame erased and drawn again between two updates is not a blank tail: nothing goes.
+    #[test]
+    fn a_frame_drawn_again_keeps_its_lines() {
+        let mut s = Session::new(30, 8);
+        feed(&mut s, b"one\r\ntwo\r\nthree");
+        feed(&mut s, b"\x1b[1;4H");
+        assert_eq!(s.transcript.lines, vec!["one", "two", "three"]);
+        feed(&mut s, b"\x1b[2;1H\x1b[J\x1b[1;4H");
+        assert_eq!(s.transcript.lines, vec!["one", "", ""]);
+        feed(&mut s, b"\x1b[2;1Htwo\r\nthree\x1b[1;4H");
+        assert_eq!(s.transcript.lines, vec!["one", "two", "three"]);
+        // A blank row the cursor rests on goes with them, as blank rows the cursor reached
+        // are not lines yet; it is one again when something is typed there.
+        feed(&mut s, b"\x1b[2;1H\x1b[J");
+        feed(&mut s, b"");
+        assert_eq!(s.transcript.lines, vec!["one"]);
+        feed(&mut s, b"x");
+        assert_eq!(s.transcript.lines, vec!["one", "x"]);
+    }
+
+    /// A row that was the second half of a wrapped line and is a line of its own now does not
+    /// overwrite the line it was part of.
+    #[test]
+    fn a_row_that_stops_continuing_gets_a_line_of_its_own() {
+        let mut s = Session::new(10, 5);
+        feed(&mut s, b"0123456789abc\r\n");
+        assert_eq!(s.transcript.lines, vec!["0123456789abc"]);
+        feed(&mut s, b"\x1b[2;1H\x1b[2Kxyz");
+        assert_eq!(s.transcript.lines, vec!["0123456789", "xyz"]);
+    }
+
+    /// Blank rows at the bottom of what was printed are lines once something follows them.
+    #[test]
+    fn trailing_blank_rows_wait_for_what_follows() {
+        let mut s = Session::new(20, 8);
+        feed(&mut s, b"foo\r\n\r\n\r\n");
+        assert_eq!(s.transcript.lines, vec!["foo"]);
+        feed(&mut s, b"bar\r\n");
+        assert_eq!(s.transcript.lines, vec!["foo", "", "", "bar"]);
+    }
 
     /// ConPTY's cls: home, then every row blanked with erase-line, then the next prompt drawn
     /// at the top. The line the command was typed on keeps its text, and the next prompt is a

@@ -43,10 +43,11 @@
   const tabItems = new Map();   // terminal id -> its <li>
   let watching = null;          // the terminal id shown
   let base = 0;                 // absolute number of lines[0]
-  let lines = [];               // text of each line
+  let lines = [];               // text of each line, as shown
   let elements = [];            // the element of each line
-  let commands = new Set();     // absolute numbers of command lines
   let sections = [];            // commands and turns: { kind, start, end, name, end_text }
+  let breaks = new Set();       // numbers of the lines a separator goes before
+  const rules = new Map();      // number -> its separator on the page
   const placed = new Map();     // 'kind:start' -> { node, end } for the sections on the page
   let screenRows = null;
   let state = NO_STATE;
@@ -117,9 +118,10 @@
       case 'tabs': showTabs(m.tabs); break;
       case 'reset': if (m.tab === watching) reset(m); break;
       case 'trim': if (m.tab === watching) trim(m.base); break;
+      case 'cut': if (m.tab === watching) cut(m.at); break;
       case 'lines': if (m.tab === watching) changeLines(m); break;
-      case 'commands': if (m.tab === watching) setCommands(m.commands); break;
       case 'sections': if (m.tab === watching) setSections(m.sections); break;
+      case 'breaks': if (m.tab === watching) changeBreaks(m); break;
       case 'screen': if (m.tab === watching) showScreen(m.screen); break;
       case 'state': if (m.tab === watching) setState(m); break;
       case 'speak': if (m.tab === watching) speak(m.lines); break;
@@ -235,8 +237,9 @@
     base = 0;
     lines = [];
     elements = [];
-    commands = new Set();
     sections = [];
+    breaks = new Set();
+    rules.clear();
     placed.clear();
     transcript.replaceChildren();
     showScreen(null);
@@ -246,21 +249,38 @@
     return box.scrollHeight - box.scrollTop - box.clientHeight < 40;
   }
 
-  function lineElement(number, text) {
-    const element = document.createElement(commands.has(number) ? 'h3' : 'div');
+  // The server sends each line as the output review shows it: null when the review leaves
+  // it out (drawing or a timestamp and nothing else, or a blank line), its text, or
+  // [text, level] for a command, a turn or a line a keyword matches, a heading of that level.
+  function lineText(value) {
+    if (value === null) return '';
+    return Array.isArray(value) ? value[0] : value;
+  }
+
+  function lineElement(number, value) {
+    const level = Array.isArray(value) ? Math.min(Math.max(Number(value[1]) || 1, 1), 6) : 0;
+    const element = document.createElement(level ? `h${level}` : 'div');
     element.className = 'line';
     element.dataset.n = number;
-    element.textContent = text;
+    element.textContent = lineText(value);
+    // A line left out stays, hidden, so line numbers and regions still count it.
+    if (value === null) element.hidden = true;
     return element;
+  }
+
+  function sameKind(element, value) {
+    const tag = Array.isArray(value) ? `H${Math.min(Math.max(Number(value[1]) || 1, 1), 6)}` : 'DIV';
+    return element.tagName === tag && element.hidden === (value === null);
   }
 
   function reset(m) {
     const follow = nearEnd(transcript) || lines.length === 0;
     base = m.base;
-    lines = m.lines.slice();
-    commands = new Set(m.commands);
-    elements = lines.map((text, i) => lineElement(base + i, text));
+    lines = m.lines.map(lineText);
+    elements = m.lines.map((value, i) => lineElement(base + i, value));
     sections = [];
+    breaks = new Set(m.breaks || []);
+    rules.clear();
     placed.clear();
     transcript.replaceChildren(...elements);
     limitLines();
@@ -282,6 +302,24 @@
         p.node.remove();
         placed.delete(key);
       }
+    }
+    layoutBreaks();
+  }
+
+  // Blank lines went from the end: they leave the page. Reading that was in them goes on
+  // from the last line left. The regions stay, for the lines that come next.
+  function cut(at) {
+    const keep = Math.min(Math.max(at - base, 0), lines.length);
+    const gone = elements.slice(keep);
+    const hadFocus = gone.some((element) => element.contains(document.activeElement));
+    for (const element of gone) element.remove();
+    lines.splice(keep);
+    elements.splice(keep);
+    layoutBreaks();
+    if (hadFocus && elements.length) {
+      const last = elements[elements.length - 1];
+      last.tabIndex = -1;
+      last.focus({ preventScroll: true });
     }
   }
 
@@ -383,7 +421,43 @@
     // A line that is moved loses focus: give it back.
     const focused = document.activeElement;
     applySections(list);
+    layoutBreaks();
     if (focused && focused !== document.activeElement && transcript.contains(focused)) focused.focus({ preventScroll: true });
+    if (follow) transcript.scrollTop = transcript.scrollHeight;
+  }
+
+  // A separator right before each line where the colour changes, wherever the line is now:
+  // lines move as regions begin and end, and their separators are put back beside them.
+  function layoutBreaks() {
+    for (const [number, rule] of rules) {
+      if (!breaks.has(number) || !elements[number - base]) {
+        rule.remove();
+        rules.delete(number);
+      }
+    }
+    for (const number of breaks) {
+      const element = elements[number - base];
+      if (!element) continue;
+      let rule = rules.get(number);
+      if (rule && rule.nextSibling === element) continue;
+      if (!rule) {
+        rule = document.createElement('hr');
+        rules.set(number, rule);
+      }
+      element.before(rule);
+    }
+    for (const [number, rule] of rules) {
+      // One is enough where a region has just ended with its own.
+      const before = rule.previousElementSibling;
+      rule.hidden = !!before && before.tagName === 'SECTION' && before.lastElementChild?.tagName === 'HR';
+    }
+  }
+
+  function changeBreaks(m) {
+    const follow = nearEnd(transcript);
+    for (const number of m.remove) breaks.delete(number);
+    for (const number of m.add) breaks.add(number);
+    layoutBreaks();
     if (follow) transcript.scrollTop = transcript.scrollHeight;
   }
 
@@ -393,38 +467,33 @@
 
   function changeLines(m) {
     const follow = nearEnd(transcript);
-    for (const [number, text] of m.set) {
+    for (const [number, value] of m.set) {
       const i = number - base;
       if (i >= 0 && i < lines.length) {
-        lines[i] = text;
-        elements[i].textContent = text;
+        lines[i] = lineText(value);
+        if (sameKind(elements[i], value)) {
+          elements[i].textContent = lines[i];
+        } else {
+          // Became a heading, or stopped being one: a new element in its place, keeping focus.
+          const element = lineElement(number, value);
+          const hadFocus = elements[i] === document.activeElement;
+          elements[i].replaceWith(element);
+          elements[i] = element;
+          if (hadFocus) { element.tabIndex = -1; element.focus(); }
+        }
       }
     }
     if (m.append.length) {
-      m.append.forEach((text, k) => {
-        const element = lineElement(m.at + k, text);
-        lines.push(text);
+      m.append.forEach((value, k) => {
+        const element = lineElement(m.at + k, value);
+        lines.push(lineText(value));
         elements.push(element);
         containerFor(m.at + k).append(element);
       });
       limitLines();
     }
+    layoutBreaks();
     if (follow) transcript.scrollTop = transcript.scrollHeight;
-  }
-
-  function setCommands(list) {
-    const old = commands;
-    commands = new Set(list);
-    lines.forEach((text, i) => {
-      const number = base + i;
-      if (commands.has(number) !== old.has(number)) {
-        const element = lineElement(number, text);
-        const hadFocus = elements[i] === document.activeElement;
-        elements[i].replaceWith(element);
-        elements[i] = element;
-        if (hadFocus) { element.tabIndex = -1; element.focus(); }
-      }
-    });
   }
 
   function showScreen(rows) {
@@ -593,7 +662,10 @@
     announce(text, flood);
   }
 
+  // Off unless turned on here; the choice is kept for next time, in this browser.
+  speakBox.checked = localStorage.getItem('accessterm-speak') === 'on';
   speakBox.addEventListener('change', () => {
+    localStorage.setItem('accessterm-speak', speakBox.checked ? 'on' : 'off');
     if (!speakBox.checked) { pendingSpeech = []; }
     announce(speakBox.checked ? 'Speaking new output.' : 'New output is not spoken.');
   });

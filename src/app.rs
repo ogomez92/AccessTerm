@@ -22,10 +22,6 @@ use crate::shell;
 use crate::speech;
 use crate::tab::{CursorUnit, Tab};
 
-pub fn is_dark() -> bool {
-    wxdragon::is_system_dark_mode()
-}
-
 mod id {
     pub const NEW_WINDOW: i32 = 5001;
     pub const NEW_TAB: i32 = 5002;
@@ -55,7 +51,7 @@ mod id {
     pub const INDENT_OFF: i32 = 5033;
     pub const INDENT_TONES: i32 = 5034;
     pub const INDENT_SPOKEN: i32 = 5035;
-    pub const SHOW_COLORS: i32 = 5036;
+    pub const ANNOUNCE_COLORS: i32 = 5036;
     pub const READ_WORD: i32 = 5040;
     pub const READ_CHARACTER: i32 = 5041;
     pub const REPEAT_LAST: i32 = 5042;
@@ -262,7 +258,7 @@ fn build_menu_bar() -> MenuBar {
         .append_separator()
         .append_check_item(id::SPEAK_OUTPUT, &k("speak_output", "&Speak Output"), "")
         .append_check_item(id::VI_MODE, &k("vi_mode", "&Vi-Style Command Line Editing"), "")
-        .append_check_item(id::SHOW_COLORS, &k("show_colors", "Show Co&lors"), "Draw the colours programs ask for in new output")
+        .append_check_item(id::ANNOUNCE_COLORS, &k("announce_colors", "Announce Co&lors"), "Say the colours in new output: (red) error")
         .append_separator()
         .build();
     terminal.append_submenu(full_screen, "&Full-Screen Programs", "");
@@ -310,7 +306,7 @@ fn refresh_checks(window: &TermWindow) {
         }
     }
     bar.check_item(id::VI_MODE, s.vi_command_line);
-    bar.check_item(id::SHOW_COLORS, s.show_colors);
+    bar.check_item(id::ANNOUNCE_COLORS, s.announce_colors);
     bar.check_item(id::TRACK_CURSOR, s.track_cursor);
     bar.check_item(id::SPEAK_SYMBOLS, s.speak_symbols);
     bar.check_item(id::SPEAK_BELL, s.speak_bell_in_full_screen);
@@ -559,17 +555,9 @@ impl TermWindow {
                     "Vi-style command line off"
                 });
             }
-            id::SHOW_COLORS => {
-                settings::update(|s| s.show_colors = !s.show_colors);
-                let on = settings::get().show_colors;
-                for window in windows() {
-                    for tab in window.tabs.borrow().iter() {
-                        if let Ok(mut t) = tab.try_borrow_mut() {
-                            t.set_colors(on);
-                        }
-                    }
-                }
-                self.announce(if on { "Colors on" } else { "Colors off" });
+            id::ANNOUNCE_COLORS => {
+                settings::update(|s| s.announce_colors = !s.announce_colors);
+                self.announce(if settings::get().announce_colors { "Announcing colors" } else { "Not announcing colors" });
             }
             id::TRACK_CURSOR => {
                 settings::update(|s| s.track_cursor = !s.track_cursor);
@@ -665,15 +653,6 @@ impl TermWindow {
             if now.remote != remote_before {
                 if let Some(problem) = crate::remote::configure() {
                     self.announce(&problem);
-                }
-            }
-            if changes.colors {
-                for window in windows() {
-                    for tab in window.tabs.borrow().iter() {
-                        if let Ok(mut t) = tab.try_borrow_mut() {
-                            t.set_colors(now.show_colors);
-                        }
-                    }
                 }
             }
             if changes.track_cursor {
@@ -875,7 +854,6 @@ fn show_about(parent: &Frame) {
 /// file. Checks that text can be added and rewritten in a read-only rich edit control without
 /// moving the caret.
 pub fn transcript_selftest() {
-    use crate::session::{StyleRun, TermColor};
     let step = |what: &str| {
         use std::io::Write;
         if let Some(path) = std::env::var_os("ACCESSTERM_SELFTEST_TRANSCRIPT") {
@@ -890,7 +868,7 @@ pub fn transcript_selftest() {
         .with_style(TextCtrlStyle::MultiLine | TextCtrlStyle::ReadOnly | TextCtrlStyle::Rich2 | TextCtrlStyle::DontWrap)
         .build();
     step("controls built");
-    let mut rich = crate::richedit::RichText::new(ctrl.get_handle(), false);
+    let mut rich = crate::richedit::RichText::new(ctrl.get_handle());
     step("rich text ready");
     let show = |label: &str, ctrl: &TextCtrl, rich: &crate::richedit::RichText| {
         use std::io::Write;
@@ -900,13 +878,12 @@ pub fn transcript_selftest() {
             }
         }
     };
-    rich.append_lines(&["one".into(), "two".into()], &[], false);
+    rich.append_lines(&["one".into(), "two".into()], false);
     show("append", &ctrl, &rich);
     rich.set_selection(4, 4);
-    let red = vec![StyleRun { start: 0, len: 2, color: Some(TermColor::Ansi(1)), background: None, bold: true, underline: false }];
-    rich.append_lines(&["three".into()], &[red], false);
+    rich.append_lines(&["three".into()], false);
     show("append with caret on line 2", &ctrl, &rich);
-    rich.replace(0, 3, "ONE!", &[], false);
+    rich.replace(0, 3, "ONE!", false);
     show("rewrite line 1", &ctrl, &rich);
     rich.set_all("screen\nrows\n", 12);
     show("set_all", &ctrl, &rich);
@@ -1005,14 +982,7 @@ fn review_window() -> Rc<Review> {
 
 fn show_review(owner: isize, snapshot: &review::Snapshot) {
     let s = settings::get();
-    let options = review::Options {
-        strip_drawing: s.review_strip_drawing,
-        strip_timestamps: s.review_strip_timestamps,
-        keep_blank_lines: s.review_keep_blank_lines,
-        show_line_numbers: s.review_show_line_numbers,
-        max_lines: s.review_max_lines,
-        mark_sections: s.review_mark_sections,
-    };
+    let options = review::Options::from_settings(&s);
     let rendered = review::render(snapshot, &s.keywords, &options, &local_time());
     let window = review_window();
     window.owner.set(owner);
@@ -1103,6 +1073,7 @@ pub fn review_selftest() {
             "error[E0425]: cannot find value, see https://doc.rust-lang.org/error_codes/E0425.html".into(),
             "warning: unused".into(),
         ],
+        colors: vec![],
         commands: std::collections::HashMap::from([(0, review::COMMAND_LEVEL)]),
         sections: vec![review::Section { kind: review::SectionKind::Command, lines: 0..4, is_finished: true, exit_code: Some(1) }],
     };

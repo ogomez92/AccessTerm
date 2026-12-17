@@ -5,6 +5,8 @@ mod acl;
 mod announcer;
 mod app;
 mod console_mode;
+mod colors;
+mod drive;
 mod keymap;
 mod keys;
 mod launch;
@@ -38,6 +40,18 @@ fn main() {
         if let Some(path) = args.get(index + 1) {
             attach_console();
             std::process::exit(replay::run(path));
+        }
+    }
+    if let Some(index) = args.iter().position(|a| a == "--replay-timed") {
+        if let Some(path) = args.get(index + 1) {
+            attach_console();
+            std::process::exit(replay::run_timed(path));
+        }
+    }
+    if let Some(index) = args.iter().position(|a| a == "--drive") {
+        if let Some(path) = args.get(index + 1) {
+            attach_console();
+            std::process::exit(drive::run(path));
         }
     }
     if args.iter().any(|a| a == "--selftest") {

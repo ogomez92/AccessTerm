@@ -370,6 +370,8 @@ pub struct Snapshot {
     /// Where it came from: the tab's title.
     pub source: String,
     pub lines: Vec<String>,
+    /// The colour of each line, None for the normal one; empty when not known.
+    pub colors: Vec<Option<String>>,
     /// Line index to heading level, for commands and turns.
     pub commands: HashMap<usize, u8>,
     /// Where each command, and each turn inside one, starts and ends, oldest first.
@@ -413,6 +415,8 @@ pub struct Options {
     pub max_lines: usize,
     /// Make each command and turn a region that says where it ends, with a separator after it.
     pub mark_sections: bool,
+    /// A separator before each line whose colour is not that of the line before it.
+    pub separate_colors: bool,
 }
 
 impl Default for Options {
@@ -424,6 +428,22 @@ impl Default for Options {
             show_line_numbers: false,
             max_lines: 0,
             mark_sections: true,
+            separate_colors: false,
+        }
+    }
+}
+
+impl Options {
+    /// The review's options as Settings has them.
+    pub fn from_settings(s: &crate::settings::Settings) -> Options {
+        Options {
+            strip_drawing: s.review_strip_drawing,
+            strip_timestamps: s.review_strip_timestamps,
+            keep_blank_lines: s.review_keep_blank_lines,
+            show_line_numbers: s.review_show_line_numbers,
+            max_lines: s.review_max_lines,
+            mark_sections: s.review_mark_sections,
+            separate_colors: s.review_separate_colors,
         }
     }
 }
@@ -469,26 +489,72 @@ pub fn name_of(section: &Section, number: usize) -> String {
     }
 }
 
+/// One line as the page shows it: drawing and timestamps out, unless it is a command. None
+/// when it was nothing else and goes.
+pub fn clean_line(raw: &str, is_command: bool, options: &Options) -> Option<String> {
+    let mut line = raw.trim_end().to_string();
+    if !is_command {
+        if options.strip_drawing {
+            line = strip_drawing(&line);
+        }
+        if options.strip_timestamps {
+            line = crate::timestamps::strip(&line);
+        }
+        if line.trim().is_empty() && !raw.trim().is_empty() {
+            return None;
+        }
+    }
+    Some(line)
+}
+
+/// Where the colour of the lines changes, which is where a separator goes: told each line in
+/// turn. Blank lines have no colour to change. Commands are headings already, and the shell
+/// colours them as they are typed, which is not what their output looks like.
+#[derive(Default)]
+pub struct ColorChanges {
+    last: Option<Option<String>>,
+}
+
+impl ColorChanges {
+    /// Whether the colour changes at this line.
+    pub fn at(&mut self, line: &str, is_command: bool, color: Option<&String>) -> bool {
+        if line.trim().is_empty() {
+            return false;
+        }
+        let color = color.filter(|_| !is_command);
+        let changed = self.last.as_ref().is_some_and(|last| last.as_ref() != color);
+        if changed || self.last.is_none() {
+            self.last = Some(color.cloned());
+        }
+        changed
+    }
+}
+
+/// One line as the remote page shows it, the same as the review: its text and heading
+/// level, or None when the review leaves it out.
+pub fn remote_line(raw: &str, command: Option<u8>, matcher: &Matcher, options: &Options) -> Option<(String, Option<u8>)> {
+    let line = clean_line(raw, command.is_some(), options)?;
+    if line.trim().is_empty() {
+        return if options.keep_blank_lines { Some((line, None)) } else { None };
+    }
+    let level = match (command, matcher.level(&line)) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    Some((line, level))
+}
+
 /// The lines as the page shows them, after Termview's order: drawing and timestamps out (a
-/// line that was nothing else goes), blank lines at either end trimmed, blank lines dropped if
-/// not wanted, and the oldest dropped past the limit. Each with its command heading level.
+/// line that was nothing else goes), blank lines at either end trimmed, a run of blank lines
+/// made one (or all dropped, if not wanted), and the oldest dropped past the limit. Each with
+/// its command heading level.
 fn clean(snapshot: &Snapshot, options: &Options) -> (Vec<(usize, String, Option<u8>)>, bool) {
     let mut lines: Vec<(usize, String, Option<u8>)> = Vec::with_capacity(snapshot.lines.len());
     for (index, raw) in snapshot.lines.iter().enumerate() {
         let command = snapshot.commands.get(&index).copied();
-        let mut line = raw.trim_end().to_string();
-        if command.is_none() {
-            if options.strip_drawing {
-                line = strip_drawing(&line);
-            }
-            if options.strip_timestamps {
-                line = crate::timestamps::strip(&line);
-            }
-            if line.trim().is_empty() && !raw.trim().is_empty() {
-                continue;
-            }
+        if let Some(line) = clean_line(raw, command.is_some(), options) {
+            lines.push((index, line, command));
         }
-        lines.push((index, line, command));
     }
     while lines.first().is_some_and(|(_, l, _)| l.trim().is_empty()) {
         lines.remove(0);
@@ -496,7 +562,16 @@ fn clean(snapshot: &Snapshot, options: &Options) -> (Vec<(usize, String, Option<
     while lines.last().is_some_and(|(_, l, _)| l.trim().is_empty()) {
         lines.pop();
     }
-    if !options.keep_blank_lines {
+    if options.keep_blank_lines {
+        // A run of blank lines -- the gaps a program's frame leaves -- says no more than one.
+        let mut after_blank = false;
+        lines.retain(|(_, l, _)| {
+            let blank = l.trim().is_empty();
+            let keep = !(blank && after_blank);
+            after_blank = blank;
+            keep
+        });
+    } else {
         lines.retain(|(_, l, _)| !l.trim().is_empty());
     }
     let truncated = options.max_lines > 0 && lines.len() > options.max_lines;
@@ -535,6 +610,7 @@ pub fn render(snapshot: &Snapshot, keywords: &[Keyword], options: &Options, take
     // The sections open at this point of the page, outermost first, by index.
     let mut open: Vec<usize> = Vec::new();
     let mut next_section = 0;
+    let mut colors = ColorChanges::default();
     let close = |body: &mut String, index: usize| {
         let section = &snapshot.sections[index];
         body.push_str(&format!("<p class=\"end\">{}</p>\n</section>\n<hr>\n", escape(&end_of(section, numbers[index]))));
@@ -575,6 +651,13 @@ pub fn render(snapshot: &Snapshot, keywords: &[Keyword], options: &Options, take
                 };
                 body.push_str(&format!("<section class=\"{class}\" aria-label=\"{}\">\n", escape(&name_of(section, numbers[s]))));
                 open.push(s);
+            }
+        }
+        if options.separate_colors && colors.at(line, command.is_some(), snapshot.colors.get(index).and_then(Option::as_ref)) {
+            flush(&mut body, &mut pending);
+            // One is enough where a section has just ended with its own.
+            if !body.ends_with("<hr>\n") {
+                body.push_str("<hr>\n");
             }
         }
         let shown = if options.show_line_numbers { format!("{:>width$}  {line}", number + 1) } else { line.clone() };
@@ -678,6 +761,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn remote_lines_match_the_review() {
+        let m = Matcher::new(&[Keyword::new("error", MatchType::Anywhere, 2)]);
+        let o = Options::default();
+        assert_eq!(remote_line("2026-09-02 22:11:03 - error: oops", None, &m, &o), Some(("error: oops".into(), Some(2))));
+        assert_eq!(remote_line("PS> cargo build error", Some(1), &m, &o), Some(("PS> cargo build error".into(), Some(1))));
+        assert_eq!(remote_line("\u{2500}\u{2500}\u{2500}", None, &m, &o), None);
+        assert_eq!(remote_line("", None, &m, &o), Some((String::new(), None)));
+        let no_blanks = Options { keep_blank_lines: false, ..Options::default() };
+        assert_eq!(remote_line("  ", None, &m, &no_blanks), None);
+        let keep_dates = Options { strip_timestamps: false, ..Options::default() };
+        assert_eq!(remote_line("2026-09-02 ready", None, &m, &keep_dates), Some(("2026-09-02 ready".into(), None)));
+    }
+
+    #[test]
     fn keywords_match_ignoring_case() {
         let m = Matcher::new(&[
             Keyword::new("error", MatchType::Anywhere, 2),
@@ -757,6 +854,7 @@ mod tests {
         let snapshot = Snapshot {
             source: "pwsh".into(),
             lines: vec!["PS> cargo build".into(), "compiling".into(), "error: oops <x>".into(), "\u{2500}\u{2500}\u{2500}".into(), "".into()],
+            colors: vec![],
             commands: HashMap::from([(0, 1)]),
             sections: vec![],
         };
@@ -766,12 +864,21 @@ mod tests {
         assert!(r.html.contains("<h2 id=\"last\" tabindex=\"-1\">error: oops &lt;x&gt;</h2>"));
         assert_eq!(r.html.matches("id=\"last\"").count(), 1);
         assert!(r.html.contains("<pre>\n\ncompiling</pre>"));
-        let plain = Snapshot { source: "x".into(), lines: vec!["a".into(), "b".into(), "".into()], commands: HashMap::new(), sections: vec![] };
+        let plain = Snapshot { source: "x".into(), lines: vec!["a".into(), "b".into(), "".into()], colors: vec![], commands: HashMap::new(), sections: vec![] };
         let r2 = render(&plain, &[], &Options::default(), "noon");
         assert!(r2.html.contains("<pre>\n\na\n<span id=\"last\" tabindex=\"-1\">b</span></pre>"), "{}", r2.html);
         assert_eq!(r.headings, 2);
         assert_eq!(r.lines, 3); // the blank line at the end is trimmed, as Termview does
         assert!(!r.text.contains('\u{2500}'));
+    }
+
+    /// A run of blank lines, and a rule between blank lines, read as one blank line.
+    #[test]
+    fn a_run_of_blank_lines_is_one() {
+        let lines = ["a", "", "", "  ", "b", "", "\u{2500}\u{2500}\u{2500}", "", "c"];
+        let snapshot = Snapshot { source: "x".into(), lines: lines.iter().map(|l| l.to_string()).collect(), colors: vec![], commands: HashMap::new(), sections: vec![] };
+        let r = render(&snapshot, &[], &Options::default(), "noon");
+        assert_eq!(r.text, "a\n\nb\n\nc\n", "{}", r.text);
     }
 
     #[test]
@@ -791,6 +898,7 @@ mod tests {
                 "not a git command".into(),
                 "PS> ".into(),
             ],
+            colors: vec![],
             commands: HashMap::from([(0, 1), (1, 1), (3, 1), (7, 1)]),
             sections: vec![
                 Section { kind: SectionKind::Command, lines: 0..7, is_finished: true, exit_code: Some(0) },
@@ -832,5 +940,24 @@ mod tests {
         let r = render(&snapshot, &[], &off, "noon");
         assert!(!r.html.contains("<section") && !r.html.contains("End of"));
         assert_eq!(r.html.matches("<h1>").count(), 4);
+    }
+
+    #[test]
+    fn colour_changes_get_a_separator() {
+        let red = || Some("red".to_string());
+        let snapshot = Snapshot {
+            source: "x".into(),
+            lines: ["PS> make", "start", "bad", "", "worse", "done"].map(String::from).to_vec(),
+            colors: vec![Some("yellow".into()), None, red(), None, red(), None],
+            commands: HashMap::from([(0, 1)]),
+            sections: vec![],
+        };
+        // The page has one of its own, under the summary.
+        let off = render(&snapshot, &[], &Options::default(), "now");
+        assert_eq!(off.html.matches("<hr>").count(), 1);
+        let on = render(&snapshot, &[], &Options { separate_colors: true, ..Options::default() }, "now");
+        assert!(on.html.contains("start</pre>\n<hr>\n<pre>\n\nbad\n\nworse</pre>\n<hr>\n<pre>"), "{}", on.html);
+        assert_eq!(on.html.matches("<hr>").count(), 3);
+        assert_eq!(on.text, off.text);
     }
 }

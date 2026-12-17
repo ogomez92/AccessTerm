@@ -88,6 +88,30 @@ impl Row {
         self.cells.get(col)
     }
 
+    /// Whether this row carries on the line of `above`, the row before it: it is marked
+    /// wrapped, and the row it wrapped from really ran into the edge.
+    ///
+    /// The mark alone is not enough. ConPTY marks a row wrapped whenever a program wrote its
+    /// last column, and then sends it with no line break -- so every row a full-screen
+    /// program pads out to the edge (a menu item with spaces after it, a rule across the
+    /// screen, a blank row of a cleared box) arrives looking like the first half of one long
+    /// line with the next row. Windows Terminal shows such rows as they are, and so must the
+    /// transcript. Text that really wraps runs into the edge: the row it leaves ends in a
+    /// character, or in the one space between two words. A row that ends in two blanks, in
+    /// a blank before a row that starts with one, or in line drawing, was padded, not wrapped.
+    pub fn continues(&self, above: &Row, cols: usize) -> bool {
+        if !self.wrapped || cols < 2 {
+            return self.wrapped;
+        }
+        // The pad after a wide character is part of that character, not a blank.
+        let blank = |c: Option<&Cell>| c.is_none_or(|c| c.ch == ' ' || (c.ch == '\0' && c.width != 0));
+        let last = above.cell(cols - 1);
+        if blank(last) {
+            return !blank(above.cell(cols - 2)) && !blank(self.cell(0));
+        }
+        !last.is_some_and(|c| is_drawing(c.ch))
+    }
+
     /// Number of columns up to and including the last cell anything was written to, as
     /// SwiftTerm's getTrimmedLength: a space a program printed is text, a cell it never wrote
     /// (or erased) is not. Prompts end in a real space, and the narrator depends on it.
@@ -132,6 +156,11 @@ impl Row {
         }
         out
     }
+}
+
+/// Box drawing and block elements: what rules, borders, boxes and bars are drawn with.
+pub fn is_drawing(c: char) -> bool {
+    ('\u{2500}'..='\u{259f}').contains(&c)
 }
 
 /// Something that happened while bytes were being parsed that the session has to hear about.
@@ -355,6 +384,24 @@ impl Terminal {
             return None;
         }
         self.buffer().lines.get(row - trimmed)
+    }
+
+    /// Whether a row (by scroll-invariant number) carries on the line of the row before it
+    /// (see `Row::continues`). A row whose predecessor has been trimmed keeps its mark.
+    pub fn row_continues(&self, row: usize) -> bool {
+        let Some(line) = self.scroll_invariant_line(row) else { return false };
+        match row.checked_sub(1).and_then(|above| self.scroll_invariant_line(above)) {
+            Some(above) => line.continues(above, self.grid.cols),
+            None => line.wrapped,
+        }
+    }
+
+    /// The same, for a screen row, 0 at the top of the screen.
+    pub fn screen_row_continues(&self, row: usize) -> bool {
+        match (row.checked_sub(1).and_then(|above| self.screen_line(above)), self.screen_line(row)) {
+            (Some(above), Some(line)) => line.continues(above, self.grid.cols),
+            _ => false,
+        }
     }
 
     /// Lowest scroll-invariant row touched since the last clear, if any.

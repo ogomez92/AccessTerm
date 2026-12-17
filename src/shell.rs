@@ -35,10 +35,15 @@ pub struct ShellCommand {
     pub display_name: String,
 }
 
-/// A program on PATH, by file name. App execution aliases (how the Store installs pwsh) are
+/// A program on PATH, by file name: the PATH a new shell gets, so something installed since
+/// AccessTerm started is found. App execution aliases (how the Store installs pwsh) are
 /// reparse points that `exists` does not see, so the link itself is looked for.
 pub fn find_on_path(name: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
+    let path = registry_environment()
+        .into_iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+        .map(|(_, v)| std::ffi::OsString::from(v))
+        .or_else(|| std::env::var_os("PATH"))?;
     for dir in std::env::split_paths(&path) {
         let candidate = dir.join(name);
         if std::fs::symlink_metadata(&candidate).is_ok() {
@@ -134,8 +139,8 @@ pub fn shell_command_named(name: &str) -> ShellCommand {
     }
 }
 
-/// The environment the shell starts with: ours, plus what makes screen-reader-friendly
-/// tools behave that way.
+/// The environment the shell starts with: the system's and the user's variables as they are
+/// now, over ours, plus what makes screen-reader-friendly tools behave that way.
 pub fn environment() -> Vec<(String, String)> {
     let mut env: Vec<(String, String)> = std::env::vars()
         .filter(|(k, _)| {
@@ -143,10 +148,19 @@ pub fn environment() -> Vec<(String, String)> {
             k != "LINES" && k != "COLUMNS"
         })
         .collect();
+    // AccessTerm's own web view folder is not the shell's: a program started from it that
+    // uses WebView2 too would otherwise share it. The shell gets what was there before.
+    env.retain(|(k, _)| !k.eq_ignore_ascii_case(WEBVIEW2_FOLDER));
+    if let Some(Some(original)) = INHERITED_WEBVIEW2_FOLDER.get() {
+        env.push((WEBVIEW2_FOLDER.to_string(), original.clone()));
+    }
     let mut set = |key: &str, value: &str| {
         env.retain(|(k, _)| !k.eq_ignore_ascii_case(key));
         env.push((key.to_string(), value.to_string()));
     };
+    for (key, value) in registry_environment() {
+        set(&key, &value);
+    }
     set("TERM_PROGRAM", "AccessTerm");
     set("TERM_PROGRAM_VERSION", VERSION);
     set("COLORTERM", "truecolor");
@@ -156,13 +170,52 @@ pub fn environment() -> Vec<(String, String)> {
     set("GH_ACCESSIBLE_PROMPTER", "1");
     set("GH_ACCESSIBLE_COLORS", "1");
     set("GH_SPINNER_DISABLED", "1");
-    // AccessTerm's own web view folder is not the shell's: a program started from it that
-    // uses WebView2 too would otherwise share it. The shell gets what was there before.
-    env.retain(|(k, _)| !k.eq_ignore_ascii_case(WEBVIEW2_FOLDER));
-    if let Some(Some(original)) = INHERITED_WEBVIEW2_FOLDER.get() {
-        env.push((WEBVIEW2_FOLDER.to_string(), original.clone()));
-    }
     env
+}
+
+/// The environment a fresh sign-in would get, read from the registry now: the system's
+/// variables and the user's, PATH being the system's followed by the user's, %VARS% expanded.
+/// The environment AccessTerm inherited is a copy taken when it (or whatever started it)
+/// started, so a program installed since, which put itself on the user's PATH, is missing
+/// from it. Windows Terminal reads this afresh for each new tab too. Empty if it can't be had.
+fn registry_environment() -> Vec<(String, String)> {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::{TOKEN_DUPLICATE, TOKEN_QUERY};
+    use windows_sys::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let mut vars = Vec::new();
+    unsafe {
+        let mut token: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &mut token) == 0 {
+            return vars;
+        }
+        let mut block: *mut std::ffi::c_void = std::ptr::null_mut();
+        let ok = CreateEnvironmentBlock(&mut block, token, 0);
+        CloseHandle(token);
+        if ok == 0 || block.is_null() {
+            return vars;
+        }
+        // NAME=value strings, each ending in a NUL, the last followed by another.
+        let mut entry = block as *const u16;
+        loop {
+            let mut len = 0;
+            while *entry.add(len) != 0 {
+                len += 1;
+            }
+            if len == 0 {
+                break;
+            }
+            let text = String::from_utf16_lossy(std::slice::from_raw_parts(entry, len));
+            // A name can start with '=' (the per-drive folders), so the split is after it.
+            if let Some(eq) = text.char_indices().skip(1).find(|&(_, c)| c == '=').map(|(i, _)| i) {
+                vars.push((text[..eq].to_string(), text[eq + 1..].to_string()));
+            }
+            entry = entry.add(len + 1);
+        }
+        DestroyEnvironmentBlock(block);
+    }
+    vars
 }
 
 const WEBVIEW2_FOLDER: &str = "WEBVIEW2_USER_DATA_FOLDER";
@@ -365,6 +418,30 @@ if (-not $global:__AccessTermLoaded) {
     }
 }
 "#;
+
+#[cfg(test)]
+mod environment_tests {
+    fn get<'a>(env: &'a [(String, String)], name: &str) -> Option<&'a str> {
+        env.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+    }
+
+    #[test]
+    fn shells_get_the_path_as_it_is_now() {
+        let fresh = super::registry_environment();
+        let path = get(&fresh, "PATH").expect("the registry has a PATH");
+        assert!(!path.contains('%'), "expanded: {path}");
+        assert!(get(&fresh, "SystemRoot").is_some());
+        let env = super::environment();
+        assert_eq!(get(&env, "PATH"), Some(path));
+        assert_eq!(env.iter().filter(|(k, _)| k.eq_ignore_ascii_case("PATH")).count(), 1);
+    }
+
+    #[test]
+    fn what_only_accessterm_was_given_is_passed_on() {
+        unsafe { std::env::set_var("ACCESSTERM_TEST_INHERITED_ONLY", "kept") };
+        assert_eq!(get(&super::environment(), "ACCESSTERM_TEST_INHERITED_ONLY"), Some("kept"));
+    }
+}
 
 #[cfg(test)]
 mod webview_folder_tests {

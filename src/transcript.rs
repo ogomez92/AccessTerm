@@ -34,6 +34,8 @@ pub struct Transcript {
     pub lines: Vec<String>,
     /// Offset of the start of each line in the assembled text.
     pub offsets: Vec<usize>,
+    /// The colour of each line (see `colors::of_line`), None for the normal one.
+    pub colors: Vec<Option<String>>,
     /// Length of the assembled text, counting the break after every line.
     pub length: usize,
 }
@@ -64,6 +66,7 @@ impl Transcript {
     pub fn append(&mut self, text: &str) -> usize {
         self.offsets.push(self.length);
         self.lines.push(text.to_string());
+        self.colors.push(None);
         self.length += utf16_len(text) + 1;
         self.lines.len() - 1
     }
