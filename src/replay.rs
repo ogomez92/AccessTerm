@@ -2,7 +2,7 @@
 //! transcript it produces, without a window, a shell or a pseudo console. It is how a capture
 //! of a program that misbehaves becomes a repeatable check.
 
-use crate::announcer::{LineNews, prompt_default_spoken};
+use crate::announcer::{LineNews, prepare_speech};
 use crate::narrator::{ScreenNarrator, trim_ws};
 use crate::session::{Session, SessionEvent, TerminalUpdate};
 
@@ -81,15 +81,12 @@ impl ReplaySink {
         if let Some(item) = selected {
             self.announced.push(format!("selected: {item}"));
         }
-        let all: Vec<String> = lines
-            .into_iter()
-            .chain(question)
-            .map(|l| prompt_default_spoken(&if crate::settings::get().announce_colors { crate::colors::spoken(&l, update) } else { l }))
-            .collect();
         if self.enter_pending {
             return;
         }
-        self.announced.extend(crate::announcer::speakable(&all));
+        lines.extend(question);
+        prepare_speech(&mut lines, update, crate::settings::get().announce_colors);
+        self.announced.extend(crate::announcer::speakable(&lines));
     }
 
     fn live_question(&mut self, update: &TerminalUpdate) -> Vec<String> {
@@ -166,8 +163,8 @@ pub fn run(path: &str) -> i32 {
 }
 
 /// Replays a hex log (ACCESSTERM_HEXLOG, or the one `--drive` writes beside its raw log)
-/// with its timing: what arrived within 30 ms of the first bytes of a batch is one update,
-/// as the app coalesces them. Prints what would be spoken and the transcript.
+/// with the same first-reply and redraw windows as a live session.
+/// Prints what would be spoken and the transcript.
 pub fn run_timed(path: &str) -> i32 {
     let Ok(text) = std::fs::read_to_string(path) else {
         eprintln!("cannot read {path}");
@@ -175,7 +172,8 @@ pub fn run_timed(path: &str) -> i32 {
     };
     let mut session = Session::new(160, 50);
     let mut sink = ReplaySink::default();
-    let mut batch_start: Option<i64> = None;
+    let mut batch_due: Option<i64> = None;
+    let mut previous: Option<i64> = None;
     // A second look the session asked for (see Session::drop_blank_tail), and when.
     let mut look_at: Option<i64> = None;
     for line in text.lines() {
@@ -187,20 +185,22 @@ pub fn run_timed(path: &str) -> i32 {
         let Ok(at) = at.parse::<i64>() else { continue };
         let count: usize = count.trim_matches(|c| c == '[' || c == ']').parse().unwrap_or(0);
         let bytes: Vec<u8> = fields.take(count).filter_map(|h| u8::from_str_radix(h, 16).ok()).collect();
-        if let Some(start) = batch_start.filter(|start| at - start >= 30) {
+        if let Some(due) = batch_due.filter(|&due| at >= due) {
             session.update_due = None;
             session.publish_update(false);
             sink.take(&mut session);
-            batch_start = None;
-            look_at = session.update_due.take().map(|_| start + 30 + 150);
+            batch_due = None;
+            look_at = session.update_due.take().map(|_| due + crate::session::BLANK_TAIL_DELAY.as_millis() as i64);
         }
-        if batch_start.is_none() && look_at.is_some_and(|due| at >= due) {
+        if look_at.is_some_and(|due| at >= due) {
             look_at = None;
             session.publish_update(false);
             sink.take(&mut session);
             session.update_due = None;
         }
-        batch_start.get_or_insert(at);
+        let gap = previous.replace(at).map(|p| std::time::Duration::from_millis((at - p).max(0) as u64));
+        let due = at + crate::session::frame_delay(gap).as_millis() as i64;
+        batch_due.get_or_insert_with(|| look_at.take().map_or(due, |cleanup| cleanup.min(due)));
         session.data_received(&bytes);
         session.events.retain(|e| !matches!(e, SessionEvent::Update(_)));
         sink.take(&mut session);
@@ -224,8 +224,7 @@ pub fn run_timed(path: &str) -> i32 {
 #[cfg(test)]
 pub mod tests {
     //! A real tmux session (captured chunk by chunk with timestamps) replayed through the
-    //! session and the narrator the way the app does: bytes that arrive within 30 ms of each
-    //! other become one frame. Ported from the Mac's TmuxReplayTests.
+    //! session and the narrator with the app's frame timing. Ported from the Mac's TmuxReplayTests.
 
     use crate::narrator::{ScreenFrame, ScreenNarrator};
     use crate::session::{Session, SessionEvent};
@@ -241,9 +240,9 @@ pub mod tests {
         let mut session = Session::new(80, 24);
         let mut narrator = ScreenNarrator::default();
         let mut steps = Vec::new();
-        let mut window_start: i64 = -1000;
-        let mut pending = false;
-        let mut flush = |session: &mut Session, steps: &mut Vec<Step>, narrator: &mut ScreenNarrator| {
+        let mut previous = None;
+        let mut deadline = None;
+        let flush = |session: &mut Session, steps: &mut Vec<Step>, narrator: &mut ScreenNarrator| {
             session.events.clear();
             session.publish_update(false);
             for event in std::mem::take(&mut session.events) {
@@ -264,19 +263,17 @@ pub mod tests {
             let (at, hex) = inner.split_once(',').unwrap();
             let at: i64 = at.trim().parse().unwrap();
             let hex = hex.trim().trim_matches('"');
-            if pending && at - window_start >= 30 {
+            if deadline.is_some_and(|due| at >= due) {
                 flush(&mut session, &mut steps, &mut narrator);
-                pending = false;
+                deadline = None;
             }
             let bytes: Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
-            if !pending {
-                window_start = at;
-                pending = true;
-            }
+            let gap = previous.replace(at).map(|p: i64| std::time::Duration::from_millis((at - p).max(0) as u64));
+            deadline.get_or_insert_with(|| at + crate::session::frame_delay(gap).as_millis() as i64);
             session.data_received(&bytes);
             session.events.retain(|e| !matches!(e, SessionEvent::Update(_)));
         }
-        if pending {
+        if deadline.is_some() {
             flush(&mut session, &mut steps, &mut narrator);
         }
         steps

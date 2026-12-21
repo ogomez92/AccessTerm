@@ -1,7 +1,7 @@
 //! What in a batch of transcript changes is worth speaking, and the batching that turns a
 //! burst of lines into one utterance. A port of the Mac's Announcer.swift.
 
-use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use crate::narrator::trim_ws;
@@ -11,28 +11,30 @@ use crate::speech;
 /// Picks the lines worth speaking: not blank, not the echo of what the user just typed, and
 /// not what was last announced for that same line.
 pub struct LineNews {
-    announced: HashMap<usize, String>,
+    // Indexed like the transcript. Trimming its front only drops the corresponding
+    // entries here, even when a long-running command scrolls one line at a time.
+    announced: VecDeque<Option<String>>,
     /// Say the prompt when the shell shows a new one: where a command left you.
     pub speak_prompt: bool,
 }
 
 impl Default for LineNews {
     fn default() -> Self {
-        LineNews { announced: HashMap::new(), speak_prompt: true }
+        LineNews { announced: VecDeque::new(), speak_prompt: true }
     }
 }
 
 impl LineNews {
     /// The oldest lines were trimmed: line `first` is line 0 now.
     pub fn forget_before(&mut self, first: usize) {
-        self.announced = std::mem::take(&mut self.announced).into_iter().filter(|(l, _)| *l >= first).map(|(l, t)| (l - first, t)).collect();
+        self.announced.drain(..first.min(self.announced.len()));
     }
 
     pub fn news(&mut self, update: &TerminalUpdate) -> Vec<String> {
         let news = self.news_of(update);
         // Blank lines taken off the end: a line that comes again at their place is news.
         if let Some((start, _)) = update.truncated {
-            self.announced.retain(|&line, _| line < start);
+            self.announced.truncate(start);
         }
         news
     }
@@ -43,50 +45,61 @@ impl LineNews {
         // the item list of a menu that scrolled) arrives as a "new" line further down.
         let mut displaced: std::collections::HashSet<String> = std::collections::HashSet::new();
         for edit in &update.edits {
-            if self.announced.get(&edit.line) == Some(&edit.old) && has_words(&edit.old) {
+            if self.announced.get(edit.line).and_then(Option::as_ref) == Some(&edit.old) && has_words(&edit.old) {
                 displaced.insert(squeeze(&edit.old));
                 displaced.insert(gist(&edit.old));
             }
         }
-        let mut by_line: std::collections::BTreeMap<usize, &str> = std::collections::BTreeMap::new();
+        // Only edits can arrive out of order or more than once. Appended lines
+        // are already consecutive, even when thousands arrive in one batch.
+        let mut edits = std::collections::BTreeMap::new();
         for edit in &update.edits {
-            by_line.insert(edit.line, &edit.text);
+            if update.new_lines.is_empty() || edit.line < update.first_new_line {
+                edits.insert(edit.line, edit.text.as_str());
+            }
         }
-        for (index, text) in update.new_lines.iter().enumerate() {
-            by_line.insert(update.first_new_line + index, text);
-        }
+        let appended = update.new_lines.iter().enumerate().map(|(i, s)| (update.first_new_line + i, s.as_str()));
         let mut spoken = Vec::new();
-        for (line, text) in by_line {
+        for (line, text) in edits.into_iter().chain(appended) {
+            if line >= self.announced.len() {
+                self.announced.resize_with(line + 1, || None);
+            }
+            let slot = &mut self.announced[line];
             // The line the cursor is on at the shell is the prompt. A new prompt is said once,
             // when the shell has finished drawing it (cd tells you where you are now). What is
             // typed after it is not: the command is said when it runs.
             if update.cursor_line == Some(line) && !update.program_is_running {
                 if self.speak_prompt
                     && update.prompt_line == Some(line)
-                    && !self.announced.contains_key(&line)
+                    && slot.is_none()
                     && !trim_ws(text).is_empty()
                 {
-                    self.announced.insert(line, text.to_string());
+                    *slot = Some(text.to_string());
                     spoken.push(text.to_string());
                 }
                 continue;
             }
             // Said already: the same text, spaced the same or not (a row repainted with or
             // without the padding after it is the same line).
-            if trim_ws(text).is_empty() || update.user_echo_lines.contains(&line) || self.announced.get(&line).is_some_and(|said| squeeze(said) == squeeze(text)) {
+            if trim_ws(text).is_empty() || update.user_echo_lines.contains(&line)
+                || slot.as_ref().is_some_and(|said| said.split_whitespace().eq(text.split_whitespace()))
+            {
                 continue;
             }
-            let previous = self.announced.insert(line, text.to_string());
+            let previous = slot.replace(text.to_string());
             if !has_words(text) {
                 continue;
             }
             // The same line with only its numbers or its spinner changed: a timer ticking, a
             // percentage rising. Said when it appeared, and again when its words change.
-            if previous.as_deref().is_some_and(|p| same_words(p, text)) {
-                continue;
-            }
-            if displaced.contains(&squeeze(text)) || (has_letters(&gist(text)) && displaced.contains(&gist(text))) {
-                continue;
+            if previous.is_some() || !displaced.is_empty() {
+                let summary = gist(text);
+                if has_letters(&summary) && (displaced.contains(&summary) || previous.as_deref().is_some_and(|p| gist(p) == summary)) {
+                    continue;
+                }
+                if !displaced.is_empty() && displaced.contains(&squeeze(text)) {
+                    continue;
+                }
             }
             // A line that grew (a reply streaming in): only what it added.
             if let Some(added) = previous.as_deref().and_then(|p| growth(p, text)) {
@@ -104,7 +117,9 @@ impl LineNews {
 /// Whether a line says anything: it is not blank, and not nothing but drawing -- a rule
 /// across the screen, a box's border, a progress bar on its own.
 pub fn has_words(text: &str) -> bool {
-    !crate::review::strip_drawing(trim_ws(text)).trim().is_empty()
+    // None of the drawing or progress bar patterns can remove an ASCII letter
+    // or digit. Ordinary output needs no allocation or regex pass.
+    text.bytes().any(|b| b.is_ascii_alphanumeric()) || !crate::review::strip_drawing(trim_ws(text)).trim().is_empty()
 }
 
 fn has_letters(text: &str) -> bool {
@@ -221,7 +236,13 @@ impl LiveNews {
         if fallback {
             let changed = trim_ws(live) != trim_ws(&self.last_fallback) && has_words(live) && !same_words(&self.last_fallback, live);
             self.last_fallback = live.to_string();
-            return if changed { vec![trim_ws(live).to_string()] } else { vec![] };
+            if !changed || trim_ws(live) == trim_ws(&self.last_first) {
+                return vec![];
+            }
+            // When the cursor moves below a streamed line, LineNews has the
+            // last increment. Match that increment so it is only spoken once.
+            let added = growth(&self.last_first, live).unwrap_or(live);
+            return vec![trim_ws(added).to_string()];
         }
         let mut lines = live.split('\n');
         let first = lines.next().unwrap_or("");
@@ -263,29 +284,32 @@ pub enum Priority {
     Medium,
 }
 
-/// How long output waits before it goes to the screen reader while it trickles in: barely
-/// at all. The session has already gathered each frame, so there is nothing to wait for.
-const QUICK: Duration = Duration::from_millis(15);
-/// How long output gathers while it floods in, so the screen reader hears the latest of it
-/// instead of falling ever further behind.
-const FLOOD_GATHER: Duration = Duration::from_millis(400);
-/// The window a flood is measured over.
+// Keep the most recent complete lines. A long result in isolation still gets
+// read in full (up to the line limit). Several rapid updates can build a speech
+// backlog even if each was a single long line.
+const FLOOD_LINES: usize = 30;
+const FLOOD_WORDS: usize = 60;
 const FLOOD_WINDOW: Duration = Duration::from_millis(1500);
+const FLOOD_GATHER: Duration = Duration::from_millis(400);
+const FLOOD_QUIET: Duration = Duration::from_millis(120);
+const WORD_WAIT: Duration = Duration::from_millis(100);
 
-/// Sends output to the screen reader as soon as it appears. While output trickles in, each
-/// batch is queued behind the last, so nothing is cut off. When it floods in (more than
-/// `max_lines` lines inside a second and a half) the screen reader could never keep up, so
-/// batches are gathered for a moment, only the last `max_lines` lines of each are spoken, and
-/// they interrupt the stale backlog: what is heard stays current.
+struct Batch {
+    at: Instant,
+    lines: usize,
+    words: usize,
+}
+
 pub struct Announcer {
     /// When off, streamed output is silent. Bells and explicit reads still speak.
     pub enabled: bool,
-    pub max_lines: usize,
-    pending: Vec<String>,
-    flush_at: Option<Instant>,
+    pending: VecDeque<String>,
+    /// The end of a reply still being written, possibly halfway through a word.
+    fragment: Option<(String, Instant)>,
+    last_input: Option<Instant>,
+    last_interrupt: Option<Instant>,
     pub last_spoken: String,
-    /// When each recent line was sent, for telling a trickle from a flood.
-    recent: std::collections::VecDeque<Instant>,
+    recent: VecDeque<Batch>,
     /// End lines without punctuation of their own with a period (see `with_period`).
     pub add_periods: bool,
 }
@@ -294,78 +318,169 @@ impl Default for Announcer {
     fn default() -> Self {
         Announcer {
             enabled: true,
-            max_lines: 30,
-            pending: Vec::new(),
-            flush_at: None,
+            pending: VecDeque::new(),
+            fragment: None,
+            last_input: None,
+            last_interrupt: None,
             last_spoken: String::new(),
-            recent: std::collections::VecDeque::new(),
+            recent: VecDeque::new(),
             add_periods: true,
         }
     }
 }
 
 impl Announcer {
+    /// An increment can start with the whole word that the previous frame cut
+    /// in two. Rejoin using the actual edit, never by guessing from similar
+    /// words on neighbouring lines. Leave decorated lines and prompts alone.
+    pub fn enqueue_output(&mut self, mut lines: Vec<String>, update: &TerminalUpdate) {
+        if !self.enabled || lines.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let mut joined = false;
+        if let Some((mut held, _)) = self.fragment.take() {
+            let continuation = update.edits.iter().find_map(|edit| {
+                let old = edit.old.trim_end();
+                let added = growth(old, &edit.text)?;
+                if old.ends_with(&held) && trim_ws(added) == trim_ws(&lines[0]) {
+                    edit.text.strip_prefix(old)
+                } else {
+                    None
+                }
+            });
+            if let Some(rest) = continuation {
+                held.push_str(rest);
+                lines[0] = held;
+                joined = true;
+            } else {
+                self.enqueue_at(&[held], now);
+            }
+        }
+
+        let mut open_line = false;
+        if update.program_is_running && update.cursor_line.is_some() && !update.live_text_is_fallback {
+            let live = update.live_text.split('\n').next().unwrap_or("");
+            let single = lines.len() == 1;
+            let last = lines.last_mut().unwrap();
+            let growing = (joined && single) || update.edits.iter().any(|e| {
+                Some(e.line) == update.cursor_line && growth(&e.old, &e.text).is_some_and(|s| trim_ws(s) == trim_ws(last))
+            });
+            let tail = trim_ws(last);
+            if !tail.is_empty() && trim_ws(live).ends_with(tail) && (growing || trim_ws(live) == tail) {
+                let words = tail.split_whitespace().take(8).count();
+                let open = tail.ends_with(|c: char| c.is_alphanumeric() || matches!(c, '-' | '\'' | '’'));
+                // A new paragraph may start in the very frame that flushes a
+                // flood batch. Its first word can still be incomplete.
+                let streaming = self.last_interrupt.is_some_and(|at| now.duration_since(at) < FLOOD_WINDOW);
+                if (growing || streaming) && open && words < 8 {
+                    // Group short increments into phrases. A pause also finishes
+                    // the phrase, including a final word without punctuation.
+                    self.fragment = Some((tail.to_string(), now));
+                    lines.pop();
+                } else if open && words >= 2 {
+                    // This is a phrase inside a line. Do not add a spoken full stop.
+                    open_line = true;
+                    if !live.ends_with(char::is_whitespace) {
+                        if let Some((ready, held)) = tail.rsplit_once(char::is_whitespace) {
+                            self.fragment = Some((held.to_string(), now));
+                            *last = ready.to_string();
+                        }
+                    }
+                }
+            }
+        }
+        self.queue_lines(&lines, now, open_line);
+    }
+
     pub fn enqueue(&mut self, lines: Vec<String>) {
+        self.enqueue_at(&lines, Instant::now());
+    }
+
+    fn enqueue_at(&mut self, lines: &[String], now: Instant) {
+        self.queue_lines(lines, now, false);
+    }
+
+    fn queue_lines(&mut self, lines: &[String], now: Instant, open_line: bool) {
         if !self.enabled {
             return;
         }
-        let useful: Vec<String> =
-            speakable(&lines).into_iter().map(|l| if self.add_periods { with_period(&l) } else { l }).collect();
-        if useful.is_empty() {
+        // One extra line records that the batch overflowed. Work backwards so
+        // skipped lines in a big burst never need formatting or storing.
+        let newest = lines.iter().rev().flat_map(|s| s.rsplit('\n')).map(trim_ws)
+            .filter(|s| has_words(s)).take(FLOOD_LINES + 1);
+        let mut batch = Vec::new();
+        for (index, line) in newest.enumerate() {
+            let period = self.add_periods && !(open_line && index == 0);
+            batch.push(if period { with_period(line) } else { line.to_string() });
+        }
+        if batch.is_empty() {
             return;
         }
-        self.pending.extend(useful);
-        if self.flush_at.is_none() {
-            // One big batch goes at once; only output that keeps flooding in is gathered.
-            let now = Instant::now();
-            self.forget_old(now);
-            let delay = if self.recent.len() > self.max_lines { FLOOD_GATHER } else { QUICK };
-            self.flush_at = Some(now + delay);
-        }
+        self.last_input = Some(now);
+        let drop_count = (self.pending.len() + batch.len()).saturating_sub(FLOOD_LINES + 1);
+        self.pending.drain(..drop_count);
+        self.pending.extend(batch.into_iter().rev());
     }
 
-    fn forget_old(&mut self, now: Instant) {
-        while self.recent.front().is_some_and(|&t| now.duration_since(t) > FLOOD_WINDOW) {
-            self.recent.pop_front();
-        }
-    }
-
-    fn flooding(&mut self, now: Instant) -> bool {
-        self.forget_old(now);
-        self.recent.len() + self.pending.len() > self.max_lines
-    }
-
-    /// Drops output not yet spoken: a key the user pressed makes it stale.
+    /// The user muted, left this terminal, or asked for something more recent.
     pub fn discard_pending(&mut self) {
         self.pending.clear();
-        self.flush_at = None;
+        self.fragment = None;
+        self.recent.clear();
+        self.last_interrupt = None;
+        self.last_input = None;
     }
 
     pub fn announce_now(&mut self, text: &str, priority: Priority) {
         self.post(text, priority);
     }
 
+    /// All changes in this UI tick have arrived. Send ordinary output now.
+    /// During sustained output avoid interrupting every frame, but send the
+    /// tail promptly when the stream pauses (often at a question or prompt).
     pub fn tick(&mut self, now: Instant) {
-        if self.flush_at.is_some_and(|at| at <= now) {
-            self.flush_at = None;
-            self.flush();
-        }
-    }
-
-    fn flush(&mut self) {
-        if self.pending.is_empty() {
+        if !self.enabled {
+            self.discard_pending();
             return;
         }
-        let now = Instant::now();
-        let flooding = self.flooding(now);
-        let start = self.pending.len().saturating_sub(self.max_lines);
-        let text = self.pending[start..].join("\n");
-        // Only whether there were more than max_lines matters, so no more are remembered.
-        for _ in 0..self.pending.len().min(self.max_lines + 1) {
-            self.recent.push_back(now);
+        if self.fragment.as_ref().is_some_and(|(_, at)| now.duration_since(*at) >= WORD_WAIT) {
+            let (tail, at) = self.fragment.take().unwrap();
+            self.enqueue_at(&[tail], at);
         }
+        let Some(last) = self.last_input else { return };
+        if self.last_interrupt.is_some_and(|at| now.duration_since(at) < FLOOD_GATHER)
+            && (self.fragment.is_some() || now.duration_since(last) < FLOOD_QUIET)
+        {
+            return;
+        }
+        self.last_input = None;
+        while self.recent.front().is_some_and(|b| now.duration_since(b.at) > FLOOD_WINDOW) {
+            self.recent.pop_front();
+        }
+        let lines = self.pending.len();
+        let words = self.pending.iter().flat_map(|l| l.split_whitespace()).take(FLOOD_WORDS + 1).count();
+        let flooding = lines + self.recent.iter().map(|b| b.lines).sum::<usize>() > FLOOD_LINES
+            || (self.recent.len() >= 2 && words + self.recent.iter().map(|b| b.words).sum::<usize>() > FLOOD_WORDS);
+        self.recent.push_back(Batch { at: now, lines, words });
+
+        if flooding {
+            self.last_interrupt = Some(now);
+            // Never split a line or lose the latest question, even if it is long.
+            let mut left = FLOOD_WORDS;
+            let mut keep = 0;
+            for line in self.pending.iter().rev().take(FLOOD_LINES) {
+                let count = line.split_whitespace().take(left + 1).count();
+                if count > left {
+                    break;
+                }
+                left -= count;
+                keep += 1;
+            }
+            self.pending.drain(..lines - keep.max(1));
+        }
+        let text = self.pending.make_contiguous().join("\n");
         self.pending.clear();
-        // In a flood, the newest output replaces whatever is still queued in the reader.
         self.post(&text, if flooding { Priority::High } else { Priority::Medium });
     }
 
@@ -394,13 +509,16 @@ pub fn with_period(line: &str) -> String {
     }
 }
 
-/// The hint spoken after a yes/no prompt, so that what pressing Enter alone does is heard
-/// rather than inferred from which letter a program happened to capitalise. Only the
-/// announcement gets the hint: the transcript stays verbatim.
-pub fn prompt_default_spoken(line: &str) -> String {
-    match prompt_default_hint(line) {
-        Some(hint) => format!("{line}{hint}"),
-        None => line.to_string(),
+/// Add colour names and yes/no defaults to speech only. Both the live UI
+/// and diagnostic replays prepare a whole batch together.
+pub fn prepare_speech(lines: &mut [String], update: &TerminalUpdate, announce_colors: bool) {
+    if announce_colors {
+        crate::colors::annotate(lines, update);
+    }
+    for line in lines {
+        if let Some(hint) = prompt_default_hint(line) {
+            line.push_str(hint);
+        }
     }
 }
 
@@ -453,6 +571,151 @@ fn hint_for_choices(choices: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn capture_speech() -> std::rc::Rc<std::cell::RefCell<Vec<String>>> {
+        let captured = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let log = captured.clone();
+        speech::set_sink(Some(Box::new(move |s| log.borrow_mut().push(s.to_string()))));
+        captured
+    }
+
+    #[test]
+    fn ordinary_output_goes_in_order_in_the_same_tick() {
+        let heard = capture_speech();
+        let mut a = Announcer::default();
+        let now = Instant::now();
+        a.enqueue_at(&["First\nSecond".into()], now);
+        a.enqueue_at(&["Third".into()], now);
+        a.tick(now);
+        a.tick(now + FLOOD_GATHER);
+        assert_eq!(*heard.borrow(), ["First.\nSecond.\nThird."]);
+        let long = "A single paragraph with more than sixty words. ".repeat(10);
+        let later = now + Duration::from_secs(2);
+        a.enqueue_at(std::slice::from_ref(&long), later);
+        a.tick(later);
+        assert_eq!(a.last_spoken, long.trim_end());
+        assert!(a.last_interrupt.is_none());
+        speech::set_sink(None);
+    }
+
+    #[test]
+    fn a_wrapped_reply_joins_partial_words_and_finishes_only_once() {
+        use crate::session::{Session, SessionEvent};
+        let heard = capture_speech();
+        let mut session = Session::new(16, 8);
+        let mut a = Announcer::default();
+        let mut news = LineNews::default();
+        let mut live = LiveNews::default();
+        for bytes in ["\x1b]133;C\x07Early that morning the s", "un rose ov", "er Córdoba.\r\n"] {
+            session.data_received(bytes.as_bytes());
+            session.tick(session.update_due.unwrap());
+            for event in std::mem::take(&mut session.events) {
+                if let SessionEvent::Update(update) = event {
+                    let mut lines = news.news(&update);
+                    for extra in live.news(&update.live_text, update.live_text_is_fallback) {
+                        if !lines.contains(&extra) {
+                            lines.push(extra);
+                        }
+                    }
+                    a.enqueue_output(lines, &update);
+                }
+            }
+            a.tick(Instant::now());
+        }
+        a.tick(Instant::now() + WORD_WAIT);
+        assert_eq!(*heard.borrow(), ["Early that morning the", "sun rose over Córdoba."]);
+        speech::set_sink(None);
+    }
+
+    #[test]
+    fn a_pause_releases_the_final_word_and_mute_cancels_it() {
+        let heard = capture_speech();
+        let mut a = Announcer::default();
+        let u = TerminalUpdate {
+            program_is_running: true, cursor_line: Some(0), live_text: "All tests passed".into(),
+            ..Default::default()
+        };
+        a.enqueue_output(vec![u.live_text.clone()], &u);
+        a.tick(Instant::now());
+        a.tick(Instant::now() + WORD_WAIT);
+        assert_eq!(*heard.borrow(), ["All tests", "passed."]);
+        a.enqueue_output(vec![u.live_text.clone()], &u);
+        a.discard_pending();
+        a.tick(Instant::now() + WORD_WAIT);
+        assert_eq!(heard.borrow().len(), 2);
+        speech::set_sink(None);
+    }
+
+    #[test]
+    fn a_thousand_words_in_long_lines_catch_up_and_keep_the_final_question() {
+        use crate::session::{Session, SessionEvent};
+        let heard = capture_speech();
+        let mut a = Announcer::default();
+        let mut news = LineNews::default();
+        let mut session = Session::new(160, 50);
+        let mut now = Instant::now();
+        let mut expected = Vec::new();
+        // Ten lines per second never reaches the old 30-line threshold.
+        for i in 0..50 {
+            let line = (i * 20..(i + 1) * 20).map(|j| format!("word{j}")).collect::<Vec<_>>().join(" ");
+            session.data_received(format!("{line}\r\n").as_bytes());
+            session.tick(session.update_due.unwrap());
+            for event in std::mem::take(&mut session.events) {
+                if let SessionEvent::Update(update) = event {
+                    a.enqueue_at(&news.news(&update), now);
+                }
+            }
+            a.tick(now);
+            expected.push(line);
+            now += Duration::from_millis(100);
+        }
+        assert_eq!(session.transcript.lines, expected);
+        assert!(a.last_interrupt.is_some());
+        assert!(heard.borrow().len() < 25);
+        a.enqueue_at(&["Continue? [y/N] Press Enter for no.".into()], now);
+        a.tick(now + FLOOD_QUIET);
+        assert!(a.last_spoken.ends_with("Continue? [y/N] Press Enter for no."));
+        assert!(heard.borrow().iter().any(|s| s.contains("word999.")));
+        assert!(a.pending.is_empty());
+        speech::set_sink(None);
+    }
+
+    #[test]
+    fn flood_is_bounded_and_muting_drops_the_backlog() {
+        let heard = capture_speech();
+        let mut a = Announcer::default();
+        let now = Instant::now();
+        let batch: Vec<_> = (0..1000).map(|i| i.to_string()).collect();
+        a.enqueue_at(&batch, now);
+        assert_eq!(a.pending.len(), FLOOD_LINES + 1);
+        a.tick(now);
+        assert_eq!(a.last_spoken.lines().count(), FLOOD_LINES);
+        assert!(a.last_spoken.starts_with("970.\n"));
+        assert!(a.last_spoken.ends_with("999."));
+        a.enqueue_at(&["Stale".into()], now);
+        a.tick(now);
+        a.enabled = false;
+        a.tick(now + FLOOD_GATHER);
+        a.enabled = true;
+        a.enqueue_at(&["Fresh".into()], now + FLOOD_GATHER);
+        a.tick(now + FLOOD_GATHER);
+        assert_eq!(heard.borrow().len(), 2);
+        assert_eq!(a.last_spoken, "Fresh.");
+        assert!(a.last_interrupt.is_none());
+        speech::set_sink(None);
+    }
+
+    #[test]
+    fn trimming_and_reusing_line_numbers_preserves_redraw_history() {
+        use crate::transcript::Edit;
+        let mut n = LineNews::default();
+        n.news(&TerminalUpdate { new_lines: vec!["old".into(), "".into(), "still here".into()], ..Default::default() });
+        n.forget_before(1);
+        let edit = Edit { line: 1, location: 1, length: 10, text: "still  here".into(), old: "still here".into() };
+        assert!(n.news(&TerminalUpdate { edits: vec![edit], truncated: Some((1, 1)), ..Default::default() }).is_empty());
+        let reused = TerminalUpdate { new_lines: vec!["still here".into()], first_new_line: 1, ..Default::default() };
+        assert_eq!(n.news(&reused), ["still here"]);
+    }
 
     #[test]
     fn counters_and_spinners_are_not_news() {

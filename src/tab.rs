@@ -21,9 +21,9 @@ use std::time::{Duration, Instant};
 
 use wxdragon::prelude::*;
 
-use crate::announcer::{Announcer, LineNews, Priority, prompt_default_spoken};
+use crate::announcer::{Announcer, LineNews, Priority, prepare_speech};
 use crate::keys;
-use crate::narrator::{Indentation, ScreenFrame, ScreenNarrator, ScreenText, symbols_spoken_all, trim_ws};
+use crate::narrator::{Indentation, ScreenFrame, ScreenNarrator, screen_cursor, symbols_spoken_all, trim_ws};
 use crate::pty::{Pty, PtyEvent};
 use crate::richedit::RichText;
 use crate::session::{CommandBlock, Session, SessionEvent, TerminalUpdate};
@@ -533,7 +533,7 @@ impl Tab {
             match action {
                 Scheduled::Send(bytes) => self.session.send(&bytes),
                 Scheduled::Announce { generation, text } => {
-                    if generation == self.quiet_generation {
+                    if generation == self.quiet_generation && self.is_key_window() {
                         self.announcer.announce_now(&text, Priority::High);
                     }
                 }
@@ -548,7 +548,11 @@ impl Tab {
         }
         self.run_pending_command(now);
         self.flush_outbox();
-        self.announcer.tick(now);
+        if self.selected && self.is_key_window() {
+            self.announcer.tick(now);
+        } else {
+            self.announcer.discard_pending();
+        }
     }
 
     /// The command the command line gave, as if typed and sent, once the shell is at its
@@ -1527,19 +1531,16 @@ impl Tab {
         });
         self.drop_echo(&mut lines, update);
         let key_window = self.is_key_window();
-        if (!key_window && !self.remote_watched) || self.enter_pending() {
+        if ((!key_window || !self.announcer.enabled) && !self.remote_watched) || self.enter_pending() {
             return;
         }
         // The current line is often the last line just printed: said once, not twice.
         let extra: Vec<String> = extra.into_iter().filter(|e| !lines.iter().any(|l| trim_ws(l) == trim_ws(e))).collect();
-        let all: Vec<String> = lines
-            .into_iter()
-            .chain(extra)
-            .map(|l| prompt_default_spoken(&if s.announce_colors { crate::colors::spoken(&l, update) } else { l }))
-            .collect();
-        self.tell_remote(&all);
+        lines.extend(extra);
+        prepare_speech(&mut lines, update, s.announce_colors);
+        self.tell_remote(&lines);
         if key_window {
-            self.announcer.enqueue(all);
+            self.announcer.enqueue_output(lines, update);
         }
     }
 
@@ -1676,11 +1677,11 @@ impl Tab {
         }
     }
 
-    fn did_update(&mut self, update: TerminalUpdate) {
+    fn did_update(&mut self, mut update: TerminalUpdate) {
         self.remote_generation += 1;
         let key_window = self.is_key_window();
-        if let Some(screen) = update.alternate_screen.clone() {
-            let previous = self.screen_lines.replace(screen.clone());
+        if let Some(screen) = update.alternate_screen.take() {
+            let previous = self.screen_lines.take();
             if previous.as_ref() != Some(&screen) {
                 let mut text = String::new();
                 let mut length = 0;
@@ -1693,6 +1694,12 @@ impl Tab {
             }
             match previous {
                 None => {
+                    self.announcer.discard_pending();
+                    // Establish the cursor position now. Otherwise the first
+                    // arrow key merely establishes a baseline and goes unheard.
+                    if let Some(frame) = &update.alternate_frame {
+                        self.narrator.narrate(frame);
+                    }
                     self.set_passthrough(true);
                     self.tell_remote(&["Full-screen program started".to_string()]);
                     if key_window {
@@ -1746,14 +1753,16 @@ impl Tab {
             if let Some(frame) = update.alternate_frame {
                 // The review caret goes where the program's cursor is, quietly, so leaving
                 // the program input to read starts there.
-                let cursor = ScreenText::new(&screen, frame.cursor_row, frame.cursor_col).cursor;
+                let cursor = screen_cursor(&screen, frame.cursor_row, frame.cursor_col);
                 self.last_frame = Some(frame);
                 self.move_caret(cursor);
             }
+            self.screen_lines = Some(screen);
             return;
         }
 
         if self.screen_lines.take().is_some() {
+            self.announcer.discard_pending();
             self.narrator.reset();
             self.last_frame = None;
             self.set_passthrough(false);
@@ -1767,12 +1776,14 @@ impl Tab {
             if key_window {
                 self.announcer.announce_now("Returned to transcript", Priority::High);
             }
-        }
-
-        self.mirror_edits(&update.edits);
-        self.mirror_appended(&update.new_lines);
-        if let Some((_, offset)) = update.truncated {
-            self.mirror_truncated(offset);
+        } else {
+            // After a full-screen program, set_all above already includes the
+            // returning prompt and any output in this update.
+            self.mirror_edits(&update.edits);
+            self.mirror_appended(&update.new_lines);
+            if let Some((_, offset)) = update.truncated {
+                self.mirror_truncated(offset);
+            }
         }
         let failures: Vec<String> = update
             .finished_commands
@@ -2033,6 +2044,7 @@ impl Tab {
 
     pub fn toggle_speak_output(&mut self) {
         self.announcer.enabled = !self.announcer.enabled;
+        self.announcer.discard_pending();
         let said = if self.announcer.enabled { "Speak output on" } else { "Speak output off" };
         self.announcer.announce_now(said, Priority::High);
     }

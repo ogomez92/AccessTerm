@@ -243,10 +243,12 @@ Code session, or on the prompt just after one.
 
 ## What gets spoken
 
-- New output is spoken as soon as it appears, each batch queued behind the last. When output
-  floods in faster than it could be read (more than 30 lines in a second and a half), it is
-  gathered for a moment and only the newest 30 lines are spoken, cutting off the backlog, so
-  what you hear stays current. Everything is in the transcript.
+- AccessTerm sends new output to your screen reader as soon as it has put the screen update
+  together. It queues ordinary updates in order. If more than 30 lines arrive in a second and
+  a half, or several updates bring more than 60 words in that time, speech catches up by
+  interrupting the backlog. It keeps the newest complete lines that fit within 30 lines and
+  60 words, always keeping the last line even if it is longer. You can still read everything
+  in the transcript.
 - In a program's menu that is not full screen (Claude Code's choices, for one), Up and Down
   speak only the item that became selected -- the line that gained the marker, such as > or
   ❯ -- not every line the program redrew. File > Settings turns this off.
@@ -258,8 +260,9 @@ Code session, or on the prompt just after one.
   -- a timer ticking, a percentage rising -- until its words change ("Working (5s)" is said
   once; "Worked for 8s" is news). Lines that are nothing but drawing (a rule across the
   screen, the border of a box) are not spoken.
-- A line that grows as a reply streams in says only what it added, from the start of the
-  word that was cut off, so each word is heard once and whole.
+- While a reply streams in, AccessTerm groups short fragments into phrases. It can hold
+  the last word briefly so that a word arriving in pieces is read whole. A pause of a tenth
+  of a second releases the rest, even if the program never prints a line break.
 - What a program shows under the line the cursor is on -- the hints and status under an input
   box -- is said once while the program runs, and again only when its words change.
 - When a command finishes, the new prompt is spoken, so a command that prints nothing still
@@ -433,6 +436,10 @@ chords). What is spoken follows the program's cursor:
 | A message on the last row | The message |
 | Start a command or search | "Command", "Search forward", "Search backward" |
 | Type in insert mode | Nothing: your screen reader's typing echo covers it |
+
+In Windows Edit, moving through the file skips the line numbers, scrollbar and changing
+cursor coordinates. In less, scrolling one row reads the newly revealed line. Moving a
+page at a time reads the top line.
 
 Terminal > Full-Screen Programs holds the settings, remembered between launches: Track the
 Cursor (off brings back plain row-by-row speech), Process Symbols Inside AccessTerm (on, "how

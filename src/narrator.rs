@@ -119,6 +119,7 @@ pub struct ScreenNarrator {
     mode_known: bool,
     previous: Option<ScreenFrame>,
     hidden_frames: usize,
+    pager: bool,
 }
 
 impl Default for ScreenNarrator {
@@ -136,6 +137,7 @@ impl Default for ScreenNarrator {
             mode_known: false,
             previous: None,
             hidden_frames: 0,
+            pager: false,
         }
     }
 }
@@ -184,7 +186,7 @@ impl ScreenNarrator {
                 self.mode = marked;
                 spoken.push(marked.spoken().to_string());
             }
-        } else if self.mode_known && is_blank_line(last_row) && self.mode != Mode::Normal {
+        } else if self.mode_known && self.mode != Mode::Normal && Self::message(last_row, frame.cols).is_empty() {
             self.mode = Mode::Normal;
             spoken.push(Mode::Normal.spoken().to_string());
         }
@@ -193,6 +195,15 @@ impl ScreenNarrator {
         let word_hint = self.word_motion;
         if cursor_moved {
             self.word_motion = false;
+        }
+
+        if let Some(line) = self.pager_line(&before, frame) {
+            self.command = None;
+            self.pager = true;
+            if self.scope == Scope::Everything {
+                spoken.push(self.line_utterance(line));
+            }
+            return Some(spoken);
         }
 
         let output = if frame.cursor_row == last && Self::is_command_line(last_row) {
@@ -300,6 +311,36 @@ impl ScreenNarrator {
             spoken.push(self.line_utterance(&now.text));
         }
         Some(spoken)
+    }
+
+    /// less leaves the cursor on a colon while the page scrolls behind it.
+    /// Speak the newly revealed edge, or the top of a new page. A colon on
+    /// an unchanged screen is still an editor command.
+    fn pager_line<'a>(&mut self, before: &ScreenFrame, frame: &'a ScreenFrame) -> Option<&'a str> {
+        let last = frame.rows.len() - 1;
+        if last < 3 || before.cursor_row != last || frame.cursor_row != last || trim_ws(&frame.rows[last]) != ":" {
+            self.pager = false;
+            return None;
+        }
+        let old = &before.rows[..last];
+        let new = &frame.rows[..last];
+        if old == new {
+            return None;
+        }
+        for shift in 1..=last / 2 {
+            if old[shift..] == new[..last - shift] {
+                return Some(&new[last - 1]);
+            }
+            if new[shift..] == old[..last - shift] {
+                return Some(&new[0]);
+            }
+        }
+        // A colon by itself can also be an editor or a shell. Only infer
+        // a page jump after seeing a scroll or the initial filename prompt.
+        let previous = trim_ws(&before.rows[last]);
+        let from_title = !previous.is_empty() && !Self::is_command_line(previous);
+        let changed = old.iter().zip(new).filter(|(a, b)| a != b).count();
+        ((self.pager || from_title) && changed * 2 > last).then_some(new[0].as_str())
     }
 
     /// The rows of output that arrived between two frames of a screen that works like a
@@ -474,15 +515,30 @@ impl ScreenNarrator {
         while end + 1 < frame.rows.len().saturating_sub(1) && frame.wrapped[end + 1] {
             end += 1;
         }
-        let gutter = Self::gutter_width(frame);
+        let edit = frame.rows.last().is_some_and(|row| Self::edit_status(row));
+        let gutter = if edit { 0 } else { Self::gutter_width(frame) };
         let mut text: Vec<char> = Vec::new();
         let mut offset = 0;
         for row in start..=end {
-            let row_chars = chars(&frame.rows[row]);
-            if row == frame.cursor_row {
-                offset = text.len() + frame.cursor_col.saturating_sub(gutter);
+            let raw = &frame.rows[row];
+            let mut body = raw.as_str();
+            if edit {
+                // Windows Edit draws the number, separator and scrollbar in
+                // the terminal itself. Preserve indentation after the separator.
+                if let Some((number, content)) = raw.split_once(" │ ") {
+                    if number.trim().bytes().all(|b| b.is_ascii_digit()) {
+                        body = content;
+                    }
+                }
             }
-            text.extend_from_slice(&row_chars[gutter.min(row_chars.len())..]);
+            let skipped = if edit { raw[..raw.len() - body.len()].chars().count() } else { gutter };
+            if edit && raw.chars().count() == frame.cols {
+                body = body.strip_suffix('█').unwrap_or(body);
+            }
+            if row == frame.cursor_row {
+                offset = text.len() + frame.cursor_col.saturating_sub(skipped);
+            }
+            text.extend(body.chars().skip(gutter));
         }
         while text.last() == Some(&' ') && text.len() > offset {
             text.pop();
@@ -501,16 +557,17 @@ impl ScreenNarrator {
                 continue;
             }
             texted += 1;
-            let c = chars(row);
+            // Only spaces and ASCII digits can belong to the gutter.
+            let c = row.as_bytes();
             let mut index = 0;
-            while index < c.len() && c[index] == ' ' {
+            while index < c.len() && c[index] == b' ' {
                 index += 1;
             }
             let digits = index;
             while index < c.len() && c[index].is_ascii_digit() {
                 index += 1;
             }
-            if !(index > digits && index >= 3 && index < c.len() && c[index] == ' ') {
+            if !(index > digits && index >= 3 && index < c.len() && c[index] == b' ') {
                 continue;
             }
             widths.push(index + 1);
@@ -541,8 +598,20 @@ impl ScreenNarrator {
         matches!(row.chars().next(), Some(':') | Some('/') | Some('?'))
     }
 
+    /// Windows Edit's status bar includes the row and column on every move.
+    /// Match its format, independent of the language of the indentation label.
+    fn edit_status(row: &str) -> bool {
+        let mut fields = row.split_whitespace();
+        matches!(fields.next(), Some("[LF]" | "[CRLF]" | "[CR]"))
+            && fields.next().is_some_and(|s| s.starts_with('[') && s.ends_with(']'))
+            && fields.any(|s| s.split_once(':').is_some_and(|(r, c)| r.parse::<usize>().is_ok() && c.parse::<usize>().is_ok()))
+    }
+
     /// The left-aligned part of the last row.
     pub fn message(row: &str, cols: usize) -> String {
+        if Self::edit_status(row) {
+            return String::new();
+        }
         let c = chars(row);
         let cut = cols.saturating_sub(30);
         if c.len() > cut && (cut == 0 || c[cut - 1] == ' ') {
@@ -728,27 +797,12 @@ pub fn symbols_spoken(text: &str, use_names: bool, repeat_threshold: usize) -> S
     trim_ws(&collapsed).to_string()
 }
 
-/// The alternate screen as one piece of text: rows joined by line breaks, and the program's
-/// cursor as an offset into it, in UTF-16 units (what the rich edit control counts).
-pub struct ScreenText {
-    #[allow(dead_code)]
-    pub text: String,
-    pub cursor: usize,
-}
-
-impl ScreenText {
-    pub fn new(rows: &[String], cursor_row: usize, cursor_col: usize) -> ScreenText {
-        let mut offset = 0;
-        let mut cursor = 0;
-        for (index, row) in rows.iter().enumerate() {
-            if index == cursor_row {
-                let before: String = row.chars().take(cursor_col).collect();
-                cursor = offset + before.encode_utf16().count();
-            }
-            offset += row.encode_utf16().count() + 1;
-        }
-        ScreenText { text: rows.join("\n"), cursor }
-    }
+/// UTF-16 position in the rich edit control. Cursor-only moves need no
+/// allocation or copy of the screen.
+pub fn screen_cursor(rows: &[String], cursor_row: usize, cursor_col: usize) -> usize {
+    let Some(row) = rows.get(cursor_row) else { return 0 };
+    let before: usize = rows[..cursor_row].iter().map(|r| r.encode_utf16().count() + 1).sum();
+    before + row.chars().take(cursor_col).map(char::len_utf16).sum::<usize>()
 }
 
 #[cfg(test)]
@@ -794,6 +848,48 @@ mod tests {
         assert_eq!(out[1], s(&["blank"]));
         assert_eq!(out[2], s(&["second line here"]));
         assert_eq!(narrate(&[frame(0, 3), frame(3, 0)])[1], s(&["third"]));
+    }
+
+    #[test]
+    fn windows_edit_skips_position_gutter_and_scrollbar() {
+        let edit = |row: usize, col: usize| {
+            let rows = vec![
+                format!("{:31}█", "  1 │ alpha"),
+                format!("{:31}█", "  2 │     beta"),
+                format!(" [LF]  [UTF-8]  [Espacios:4]  {}:{}", row + 1, col + 1),
+            ];
+            ScreenFrame::new(rows, row, col + 6).with_cols(32)
+        };
+        let out = narrate(&[edit(0, 0), edit(1, 0), edit(1, 4), edit(1, 5)]);
+        assert_eq!(out[1], s(&["indent 4, beta"]));
+        assert_eq!(out[2], s(&["beta"]));
+        assert_eq!(out[3], s(&["e"]));
+        assert_eq!(ScreenNarrator::default().reading(&edit(1, 4)).character, "b");
+    }
+
+    #[test]
+    fn scrolling_less_speaks_the_revealed_line_and_page_jumps_speak_the_top() {
+        let page = |top: usize, prompt: &str| {
+            let mut rows: Vec<_> = (top..top + 5).map(|i| format!("Line {i}")).collect();
+            rows.push(prompt.into());
+            ScreenFrame::new(rows, 5, prompt.len())
+        };
+        let out = narrate(&[page(1, "sample.txt"), page(2, ":"), page(3, ":"), page(2, ":"), page(7, ":")]);
+        assert_eq!(out[1], s(&["Line 6"]));
+        assert_eq!(out[2], s(&["Line 7"]));
+        assert_eq!(out[3], s(&["Line 2"]));
+        assert_eq!(out[4], s(&["Line 7"]));
+    }
+
+    #[test]
+    fn vim_leaving_insert_mode_with_the_ruler_still_visible() {
+        let ruler = " ".repeat(140) + "3,6       Top";
+        let frames = [
+            frame(0, 0),
+            frame_with(None, 0, 0, "-- INSERT --", true),
+            frame_with(None, 0, 0, &ruler, true),
+        ];
+        assert_eq!(narrate(&frames)[2], s(&["Normal mode"]));
     }
 
     #[test]
@@ -916,10 +1012,9 @@ mod tests {
     #[test]
     fn screen_text_counts_utf16() {
         let rows = vec!["ab".to_string(), "\u{1F600}cd".to_string()];
-        let t = ScreenText::new(&rows, 1, 2);
-        assert_eq!(t.cursor, 3 + 3);
+        assert_eq!(screen_cursor(&rows, 1, 2), 3 + 3);
         let rows = vec!["ab".to_string(), "cd".to_string()];
-        assert_eq!(ScreenText::new(&rows, 0, 40).cursor, 2);
+        assert_eq!(screen_cursor(&rows, 0, 40), 2);
     }
 
     fn body_frame(last: &str, row: usize, col: usize) -> ScreenFrame {

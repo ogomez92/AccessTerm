@@ -145,6 +145,18 @@ struct RawTurn {
 
 const TURN_PREFIX: &str = "you: ";
 
+/// Open a short window for the first reply, then give ongoing redraws time to
+/// settle so we do not read a streamed word a character at a time.
+pub fn frame_delay(gap: Option<Duration>) -> Duration {
+    if gap.is_none_or(|d| d >= Duration::from_millis(100)) {
+        Duration::from_millis(12)
+    } else {
+        Duration::from_millis(30)
+    }
+}
+
+pub const BLANK_TAIL_DELAY: Duration = Duration::from_millis(150);
+
 pub struct Session {
     pub cols: usize,
     pub rows: usize,
@@ -176,6 +188,7 @@ pub struct Session {
     blank_tail: Option<usize>,
     /// When the coalesced update is due; None when none is scheduled.
     pub update_due: Option<Instant>,
+    last_input: Option<Instant>,
     pub is_running: bool,
     /// The folder the shell last said it was in (OSC 7 or 9;9), at its prompt.
     pub directory: Option<String>,
@@ -228,6 +241,7 @@ impl Session {
             wiped: false,
             blank_tail: None,
             update_due: None,
+            last_input: None,
             is_running: true,
             directory: None,
             events: Vec::new(),
@@ -316,7 +330,7 @@ impl Session {
         // home and blanks every row in turn. A screen left entirely blank is a wipe however it
         // was done.
         self.note_screen_erase();
-        self.schedule_update();
+        self.schedule_update(Instant::now());
     }
 
     /// Feeds bytes, checking for a blank screen just before each "cursor home": that is the
@@ -828,10 +842,12 @@ impl Session {
     // -- Transcript assembly --------------------------------------------------------------
 
     /// Output arrives in many small chunks; coalesce so whole frames are read, not fragments.
-    fn schedule_update(&mut self) {
-        if self.update_due.is_none() {
-            self.update_due = Some(Instant::now() + Duration::from_millis(30));
-        }
+    fn schedule_update(&mut self, now: Instant) {
+        let gap = self.last_input.replace(now).map(|last| now.duration_since(last));
+        let due = now + frame_delay(gap);
+        // A cleanup of trailing blank rows may already be scheduled. Fresh
+        // output must not wait for it, nor postpone an earlier frame.
+        self.update_due = Some(self.update_due.map_or(due, |old| old.min(due)));
     }
 
     /// Publishes the scheduled update if it is due.
@@ -1073,8 +1089,11 @@ impl Session {
             while above >= floor as isize {
                 let text = self.row_text(above as usize);
                 if !trim_ws(&text).is_empty() {
-                    live_is_echo = self.row_to_line.get(&(above as usize)).is_some_and(|l| self.user_echo_lines.contains(l));
-                    live_text = text;
+                    let line = self.row_to_line.get(&(above as usize));
+                    live_is_echo = line.is_some_and(|l| self.user_echo_lines.contains(l));
+                    // A wrapped reply can end halfway through a word on this
+                    // physical row. Compare its entire logical line for speech.
+                    live_text = line.and_then(|&i| self.transcript.lines.get(i)).cloned().unwrap_or(text);
                     live_is_fallback = true;
                     break;
                 }
@@ -1133,7 +1152,7 @@ impl Session {
         if self.blank_tail != Some(start) {
             self.blank_tail = Some(start);
             if self.update_due.is_none() {
-                self.update_due = Some(Instant::now() + Duration::from_millis(150));
+                self.update_due = Some(Instant::now() + BLANK_TAIL_DELAY);
             }
             return None;
         }
@@ -1392,6 +1411,25 @@ mod tests {
 
     fn lines(s: &Session) -> Vec<String> {
         s.transcript.lines.clone()
+    }
+
+    #[test]
+    fn fresh_output_preempts_blank_cleanup_but_redraws_still_coalesce() {
+        let mut s = Session::new(40, 6);
+        let start = Instant::now();
+        s.update_due = Some(start + BLANK_TAIL_DELAY);
+        s.schedule_update(start);
+        let first = start + Duration::from_millis(12);
+        assert_eq!(s.update_due, Some(first));
+        s.schedule_update(start + Duration::from_millis(5));
+        assert_eq!(s.update_due, Some(first));
+        s.tick(first);
+        s.schedule_update(first);
+        assert_eq!(s.update_due, Some(first + Duration::from_millis(30)));
+        s.tick(first + Duration::from_millis(30));
+        let later = start + Duration::from_secs(1);
+        s.schedule_update(later);
+        assert_eq!(s.update_due, Some(later + Duration::from_millis(12)));
     }
 
     /// A long reply, wrapped over many rows and scrolling the screen many times over, is in
@@ -1682,7 +1720,7 @@ mod conpty_tests {
     #[test]
     fn conpty_clear_screen_keeps_the_transcript() {
         let mut s = Session::new(40, 6);
-        let mut feed = |s: &mut Session, b: &[u8]| {
+        let feed = |s: &mut Session, b: &[u8]| {
             s.data_received(b);
             s.update_due = None;
             s.publish_update(false);
