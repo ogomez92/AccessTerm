@@ -2,9 +2,11 @@
 //! console is reading lines or single keys (see console_mode.rs). Run it detached from any
 //! console (Start-Process -WindowStyle Hidden, or from a GUI) or it reports nothing.
 //! Usage: modeprobe <command line> <seconds> <report file>
-#[path = "../src/pty.rs"]
+#[cfg_attr(windows, path = "../src/pty.rs")]
+#[cfg_attr(target_os = "macos", path = "../src/mac/pty.rs")]
 mod pty;
-#[path = "../src/console_mode.rs"]
+#[cfg_attr(windows, path = "../src/console_mode.rs")]
+#[cfg_attr(target_os = "macos", path = "../src/mac/console_mode.rs")]
 mod console_mode;
 use std::io::Write;
 use std::sync::mpsc::channel;
@@ -16,6 +18,7 @@ fn main() {
     let env: Vec<(String, String)> = std::env::vars().collect();
     let seconds: u64 = args[2].parse().unwrap_or(6);
     let mut out = std::fs::File::create(&args[3]).unwrap();
+    #[cfg(windows)]
     unsafe { windows_sys::Win32::System::Console::FreeConsole() };
     let p = pty::Pty::spawn(&args[1], &env, &std::env::current_dir().unwrap(), 80, 25, Box::new(move |e| {
         let _ = tx.send(e);
@@ -32,7 +35,10 @@ fn main() {
         if Instant::now() >= next {
             next += Duration::from_millis(500);
             let t = Instant::now();
+            #[cfg(windows)]
             let mode = console_mode::input_mode(p.pid);
+            #[cfg(target_os = "macos")]
+            let mode = console_mode::input_mode(p.terminal());
             let _ = writeln!(out, "{:>5}ms {:?} ({}us)", start.elapsed().as_millis(), mode, t.elapsed().as_micros());
         }
     }

@@ -29,6 +29,19 @@ pub enum ShellKind {
     Other,
 }
 
+impl ShellKind {
+    /// Whether Tab at its prompt hands the completed line back, by the integration.
+    pub fn hands_back_lines(self) -> bool {
+        self == ShellKind::PowerShell
+    }
+
+    /// Whether its prompt reads whole lines, and nothing says when a program is running: the
+    /// Command Prompt.
+    pub fn prompt_reads_lines(self) -> bool {
+        self == ShellKind::Cmd
+    }
+}
+
 pub struct ShellCommand {
     pub command_line: String,
     pub kind: ShellKind,
@@ -218,6 +231,11 @@ fn registry_environment() -> Vec<(String, String)> {
     vars
 }
 
+/// The environment a shell of this kind starts with.
+pub fn environment_for(kind: ShellKind) -> Vec<(String, String)> {
+    if kind == ShellKind::Cmd { with_cmd_prompt(environment()) } else { environment() }
+}
+
 const WEBVIEW2_FOLDER: &str = "WEBVIEW2_USER_DATA_FOLDER";
 static INHERITED_WEBVIEW2_FOLDER: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
 
@@ -276,10 +294,32 @@ pub fn history_file() -> Option<PathBuf> {
     Some(PathBuf::from(appdata).join(r"Microsoft\Windows\PowerShell\PSReadLine\ConsoleHost_history.txt"))
 }
 
+/// A paste of several lines as a script for the shell: its file, what goes in it, and the
+/// command that runs it. None for a shell AccessTerm does not know.
+pub fn paste_script(kind: ShellKind, folder: &Path, sequence: usize, lines: &str) -> Option<(PathBuf, Vec<u8>, String)> {
+    match kind {
+        ShellKind::PowerShell => {
+            let file = folder.join(format!("paste-{sequence}.ps1"));
+            let quoted = file.to_string_lossy().replace('\'', "''");
+            let command = format!("Invoke-Expression (Get-Content -Raw -LiteralPath '{quoted}')");
+            Some((file, format!("\u{FEFF}{lines}").into_bytes(), command))
+        }
+        ShellKind::Cmd => {
+            let file = folder.join(format!("paste-{sequence}.cmd"));
+            let command = format!("call \"{}\"", file.to_string_lossy());
+            Some((file, lines.replace('\n', "\r\n").into_bytes(), command))
+        }
+        ShellKind::Other => None,
+    }
+}
+
 /// The commands in PSReadLine's history, oldest first, with commands that span several lines
 /// (saved with a backtick at the end of each line but the last) left out: the command line is
 /// one line.
-pub fn load_history() -> Vec<String> {
+pub fn load_history(kind: ShellKind) -> Vec<String> {
+    if kind != ShellKind::PowerShell {
+        return vec![];
+    }
     let Some(path) = history_file() else { return vec![] };
     let Ok(bytes) = std::fs::read(&path) else { return vec![] };
     let text = String::from_utf8_lossy(&bytes);

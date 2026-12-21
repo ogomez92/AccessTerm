@@ -13,6 +13,47 @@ reads them the way it reads any text.
 It needs Windows 10 version 1809 or later; Windows 11 is recommended (command blocks and Tab
 completion rely on escape sequences that Windows 11's console host passes through).
 
+## On the Mac
+
+This manual is written for Windows. AccessTerm also runs on the Mac, from the same code, with
+VoiceOver; everything in it holds there too, with these differences.
+
+**Keys.** Command does what Ctrl does in AccessTerm's own shortcuts, and Option what Alt does:
+Ctrl+Shift+O is Command+Shift+O, Alt+Up is Option+Up. These are other keys altogether:
+
+| Mac | Windows | Action |
+| --- | --- | --- |
+| Command+N | Ctrl+Shift+N | New window |
+| Command+T | Ctrl+Shift+T | New tab |
+| Command+W | Ctrl+Shift+W | Close tab |
+| Command+Shift+W | | Close window |
+| Control+Tab, Control+Shift+Tab | Ctrl+Tab, Ctrl+Shift+Tab | Next and previous tab |
+| Command+F | Ctrl+Shift+F | Find; then Command+G and Command+Shift+G |
+| Command+K | | Clear the transcript |
+| Control+1 to Control+0 | Alt+1 to Alt+0 | Speak the last line, the 2nd from the end, ... |
+| Command+period | Ctrl+Shift+X | Interrupt |
+
+The Control key belongs to the shell and to programs. Control+C on the command line always
+interrupts: copying is Command+C. While there is text on the command line, Control+A, B, D, E,
+F, H, K, T and Y edit it, as in any Mac text field. Option types characters (@ and # on some
+keyboards) and is never Meta. Shift+Enter and Control+Enter are sent as Escape, Enter, which is
+"a new line" to Claude Code.
+
+**Shell.** The default is your account's own. zsh gets what PowerShell gets on Windows -- command
+blocks, exit codes, the folder for new tabs, Tab completion on the command line, history -- with
+nothing to edit: AccessTerm has zsh read a file of its own first, which hands over to yours. It
+turns off zsh-autosuggestions and the prompt on the right in its own terminals, because both
+would be read as part of the line. Other shells (bash, fish) run, without those.
+
+**Settings** are in ~/Library/Application Support/AccessTerm Rust. Another app called AccessTerm
+has the plain name; the two do not touch each other's.
+
+**VoiceOver** speaks what AccessTerm announces; there is nothing to install or to set up.
+
+**Building** needs Rust, Xcode's command line tools and CMake. `./deploy-mac.sh` builds a release
+and makes target/AccessTerm Rust.app, which you can move where you like (`--to <folder>` puts it
+there). It is signed for the Mac it was built on only.
+
 ## What the window looks like
 
 Two areas, top to bottom. Ctrl+1 and Ctrl+2 move between them from anywhere, and Tab moves
@@ -531,6 +572,9 @@ first: Windows will not replace a running program.
   few commands into it, and prints the transcript, the command blocks and what would be said.
 - ACCESSTERM_SELFTEST_SETTINGS=<file> opens File > Settings, writes every control on every tab
   to that file, and cancels it.
+- On the Mac, ACCESSTERM_SELFTEST_WINDOW=<script> opens a window nobody sees, presses the keys the
+  script says, and writes what has focus and what the terminal holds to <script>.out: see
+  src/mac/window_test.rs. ACCESSTERM_DATA_DIR=<folder> keeps settings apart while trying things.
 - ACCESSTERM_SELFTEST_REVIEW=<file> opens the output review on sample output, writes what the
   page holds (headings, links) and whether its buttons reach the app to that file, and quits.
 - ACCESSTERM_REMOTE_LOG=<file> notes remote access connections that fail before a request.

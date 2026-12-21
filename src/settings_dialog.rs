@@ -130,7 +130,7 @@ pub fn run(parent: &Frame) -> Option<Changes> {
     // The bell: the Windows beep, nothing, or a sound from the sounds folder. Each plays as
     // it is selected, so arrowing through the list is hearing them.
     let mut bell_values = vec![sounds::WINDOWS_BEEP.to_string(), sounds::NONE.to_string()];
-    let mut bell_labels = vec!["Windows beep".to_string(), "None".to_string()];
+    let mut bell_labels = vec![format!("{} beep", crate::platform::SYSTEM_NAME), "None".to_string()];
     for name in sounds::available() {
         bell_labels.push(sounds::label(&name));
         bell_values.push(name);
@@ -302,6 +302,7 @@ pub fn run(parent: &Frame) -> Option<Changes> {
 
     // OK stays in the dialog while remote access is set up in a way that cannot work.
     let (accepted, remote_settings) = loop {
+        crate::platform::name_controls(dialog.get_handle());
         if dialog.show_modal() != ID_OK {
             break (false, None);
         }
@@ -581,6 +582,7 @@ fn keyword_editor(parent: &Dialog, keyword: &Keyword, title: &str) -> Option<Key
     pattern.set_focus();
 
     let result = loop {
+        crate::platform::name_controls(dialog.get_handle());
         if dialog.show_modal() != ID_OK {
             break None;
         }
@@ -724,10 +726,12 @@ fn shortcut_editor(parent: &Dialog, command: &str, current: &str) -> Option<Stri
     let sizer = BoxSizer::builder(Orientation::Vertical).build();
     let intro = StaticText::builder(&dialog).with_label(&format!("Now: {}", parts.describe())).build();
     sizer.add(&intro, 0, SizerFlag::All, 6);
-    let ctrl = CheckBox::builder(&dialog).with_label("C&trl").with_value(parts.ctrl).build();
-    let alt = CheckBox::builder(&dialog).with_label("&Alt").with_value(parts.alt).build();
+    let mac = cfg!(target_os = "macos");
+    let ctrl = CheckBox::builder(&dialog).with_label(if mac { "Command" } else { "C&trl" }).with_value(parts.ctrl).build();
+    let control = mac.then(|| CheckBox::builder(&dialog).with_label("Control").with_value(parts.control).build());
+    let alt = CheckBox::builder(&dialog).with_label(if mac { "Option" } else { "&Alt" }).with_value(parts.alt).build();
     let shift = CheckBox::builder(&dialog).with_label("&Shift").with_value(parts.shift).build();
-    for check in [&ctrl, &alt, &shift] {
+    for check in [Some(&ctrl), control.as_ref(), Some(&alt), Some(&shift)].into_iter().flatten() {
         sizer.add(check, 0, SizerFlag::All, 6);
     }
     let key_label = StaticText::builder(&dialog).with_label("&Key:").build();
@@ -747,12 +751,14 @@ fn shortcut_editor(parent: &Dialog, command: &str, current: &str) -> Option<Stri
     ctrl.set_focus();
 
     let result = loop {
+        crate::platform::name_controls(dialog.get_handle());
         if dialog.show_modal() != ID_OK {
             break None;
         }
         let index = key.get_selection().unwrap_or(0) as usize;
         let chosen = Parts {
             ctrl: ctrl.get_value(),
+            control: control.as_ref().is_some_and(|c| c.get_value()),
             alt: alt.get_value(),
             shift: shift.get_value(),
             key: if index == 0 { String::new() } else { keys[index - 1].0.clone() },

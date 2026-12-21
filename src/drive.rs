@@ -176,7 +176,7 @@ pub fn run(script_path: &str) -> i32 {
     println!("shell: {}", command.command_line);
     let (tx, rx) = channel();
     let dir = std::env::current_dir().unwrap_or_else(|_| shell::home_dir());
-    let pty = match Pty::spawn(&command.command_line, &shell::environment(), &dir, 160, 50, Box::new(move |e| {
+    let pty = match Pty::spawn(&command.command_line, &shell::environment_for(command.kind), &dir, 160, 50, Box::new(move |e| {
         let _ = tx.send(e);
     })) {
         Ok(p) => p,

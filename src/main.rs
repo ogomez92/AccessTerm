@@ -1,9 +1,13 @@
-//! AccessTerm for Windows: a terminal built for screen reader users.
+//! AccessTerm: a terminal built for screen reader users, on Windows and the Mac. What each
+//! system does its own way is in a module of the same name for each: in src for Windows, in
+//! src/mac for the Mac.
 #![windows_subsystem = "windows"]
 
+#[cfg_attr(target_os = "macos", path = "mac/acl.rs")]
 mod acl;
 mod announcer;
 mod app;
+#[cfg_attr(target_os = "macos", path = "mac/console_mode.rs")]
 mod console_mode;
 mod colors;
 mod drive;
@@ -11,18 +15,25 @@ mod keymap;
 mod keys;
 mod launch;
 mod narrator;
+#[cfg_attr(target_os = "macos", path = "mac/platform.rs")]
+mod platform;
+#[cfg_attr(target_os = "macos", path = "mac/pty.rs")]
 mod pty;
 mod remote;
 mod replay;
 mod review;
+#[cfg_attr(target_os = "macos", path = "mac/richedit.rs")]
 mod richedit;
 mod selftest;
 mod session;
 mod settings;
 mod settings_dialog;
+#[cfg_attr(target_os = "macos", path = "mac/shell.rs")]
 mod shell;
+#[cfg_attr(target_os = "macos", path = "mac/single_instance.rs")]
 mod single_instance;
 mod sounds;
+#[cfg_attr(target_os = "macos", path = "mac/speech.rs")]
 mod speech;
 mod tab;
 mod timestamps;
@@ -31,6 +42,15 @@ mod transcript;
 mod vi;
 mod vt;
 
+#[cfg(target_os = "macos")]
+#[path = "mac/window_test.rs"]
+mod window_test;
+
+/// Whether this run is the test of a window that is not to be shown.
+pub fn is_window_test() -> bool {
+    cfg!(target_os = "macos") && std::env::var_os("ACCESSTERM_SELFTEST_WINDOW").is_some()
+}
+
 /// The manual, shown by Help > AccessTerm Help.
 pub const HELP_TEXT: &str = include_str!("../README.md");
 
@@ -38,42 +58,50 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if let Some(index) = args.iter().position(|a| a == "--replay") {
         if let Some(path) = args.get(index + 1) {
-            attach_console();
+            platform::attach_console();
             std::process::exit(replay::run(path));
         }
     }
     if let Some(index) = args.iter().position(|a| a == "--replay-timed") {
         if let Some(path) = args.get(index + 1) {
-            attach_console();
+            platform::attach_console();
             std::process::exit(replay::run_timed(path));
         }
     }
     if let Some(index) = args.iter().position(|a| a == "--drive") {
         if let Some(path) = args.get(index + 1) {
-            attach_console();
+            platform::attach_console();
             std::process::exit(drive::run(path));
         }
     }
     if args.iter().any(|a| a == "--selftest") {
-        attach_console();
+        platform::attach_console();
         std::process::exit(selftest::run());
     }
     if let Some(index) = args.iter().position(|a| a == "--import-keywords") {
-        attach_console();
+        platform::attach_console();
         let replace = args.iter().any(|a| a == "--replace");
         std::process::exit(import_keywords(args.get(index + 1).map(String::as_str), replace));
     }
     // The web view's cache goes with the settings, so the program's folder is all of it.
     // Set before anything starts, while this is the only thread; the shells do not get it.
     shell::use_own_webview_folder(&settings::app_data_dir().join("webview"));
+    platform::prepare_app();
     // Diagnostic: exercises the transcript control in a window that is never shown.
     if std::env::var_os("ACCESSTERM_SELFTEST_TRANSCRIPT").is_some() {
         let _ = wxdragon::main(|_| app::transcript_selftest());
         return;
     }
     // Diagnostic: opens File > Settings, lists its controls, and cancels it.
+    #[cfg(windows)]
     if std::env::var_os("ACCESSTERM_SELFTEST_SETTINGS").is_some() {
         let _ = wxdragon::main(|_| app::settings_selftest());
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(script) = std::env::var_os("ACCESSTERM_SELFTEST_WINDOW") {
+        window_test::use_private_clipboard();
+        let _ = wxdragon::main(move |_| app::window_selftest(script.clone().into()));
         return;
     }
     // Diagnostic: opens the output review on sample output and records what it holds.
@@ -105,12 +133,7 @@ fn main() {
             return;
         }
     }
-    // Control-C must reach the shells. A program started by one that ignores it (Git Bash
-    // does, and some launchers) inherits "ignore Control-C", and so would every shell started
-    // from here: clear it before any is.
-    unsafe {
-        windows_sys::Win32::System::Console::SetConsoleCtrlHandler(None, 0);
-    }
+    platform::heed_control_c();
     let _ = wxdragon::main(move |_| {
         app::start(launch.clone());
     });
@@ -119,7 +142,7 @@ fn main() {
 /// Says something about the command line: in the console AccessTerm was started from, or, when
 /// there is none (a shortcut, Explorer, the Run dialog), in a message box.
 fn tell(text: &str, problem: bool) {
-    if attach_console() {
+    if platform::attach_console() {
         if problem {
             eprintln!("{text}");
         } else {
@@ -127,13 +150,7 @@ fn tell(text: &str, problem: bool) {
         }
         return;
     }
-    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MessageBoxW};
-    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
-    let (body, title) = (wide(text), wide("AccessTerm"));
-    let icon = if problem { MB_ICONWARNING } else { MB_ICONINFORMATION };
-    unsafe {
-        MessageBoxW(std::ptr::null_mut(), body.as_ptr(), title.as_ptr(), MB_OK | icon);
-    }
+    platform::message_box(text, problem);
 }
 
 /// `accessterm --import-keywords <file> [--replace]`: adds the output review keywords in a
@@ -176,11 +193,4 @@ fn import_keywords(path: Option<&str>, replace: bool) -> i32 {
         println!("  {}", keyword.describe());
     }
     0
-}
-
-/// A GUI program has no console of its own; for the diagnostic modes, print to the console
-/// it was started from.
-fn attach_console() -> bool {
-    use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
-    unsafe { AttachConsole(ATTACH_PARENT_PROCESS) != 0 }
 }

@@ -30,6 +30,26 @@ pub enum Parsed {
     Version,
 }
 
+#[cfg(target_os = "macos")]
+pub const USAGE: &str = "\
+Usage: accessterm [folder or file] [options]
+
+  folder or file        Start in this folder. A file means the folder it is in.
+  -d, --dir <folder>    The same, as an option.
+  -c, --command <text>  Run this command once the shell is ready.
+  -s, --shell <shell>   zsh, bash, fish, or a command line of your own,
+                        for this launch only.
+  -- <command words>    Everything after -- is the command to run.
+  -h, --help            Show this help.
+  -v, --version         Show the version.
+
+Examples:
+  accessterm .
+  accessterm ~/Projects/site -c \"npm run dev\"
+  accessterm --shell bash --dir ~/Downloads
+  accessterm ~/Repos/app -- git status";
+
+#[cfg(windows)]
 pub const USAGE: &str = "\
 Usage: accessterm [folder or file] [options]
 
@@ -188,8 +208,8 @@ mod tests {
 
     #[test]
     fn environment_variables_expand() {
-        let home = std::env::var("USERPROFILE").unwrap();
-        assert_eq!(expand_env("%USERPROFILE%\\x"), format!("{home}\\x"));
+        let path = std::env::var("PATH").unwrap();
+        assert_eq!(expand_env("%PATH%\\x"), format!("{path}\\x"));
         assert_eq!(expand_env("100%"), "100%");
         assert_eq!(expand_env("%NOT_A_REAL_VARIABLE_XYZ%"), "%NOT_A_REAL_VARIABLE_XYZ%");
     }

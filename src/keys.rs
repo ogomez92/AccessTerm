@@ -52,6 +52,9 @@ pub fn encode_special(code: i32, shift: bool, alt: bool, ctrl: bool, app_cursor:
                 csi_tilde([15, 17, 18, 19, 20, 21, 23, 24][n - 4], m)
             }
         }
+        // On the Mac it goes as Enter with Alt does, which is what programs that tell the two
+        // apart (Claude Code) have terminals set up to send for "a new line, do not send".
+        WXK_RETURN | WXK_NUMPAD_ENTER if cfg!(not(windows)) && (ctrl || shift) => vec![0x1b, b'\r'],
         // VT has no Enter with Ctrl or Shift, so it goes as the key event itself, down and up
         // (ConPTY's win32-input-mode: key, scan code, character, down, modifiers, count).
         WXK_RETURN | WXK_NUMPAD_ENTER if ctrl || shift => {
@@ -88,6 +91,9 @@ pub fn encode_special(code: i32, shift: bool, alt: bool, ctrl: bool, app_cursor:
 /// that edit the line here. `has_text` and `has_selection` are about the command line: Ctrl+A
 /// selects and Ctrl+Z undoes what is there, and Ctrl+C and Ctrl+X take what is selected.
 /// F10 and everything with Alt stay with Windows, for the menus and Alt+F4.
+///
+/// On the Mac copying and undoing are Command's, so Control-C is always an interrupt; and
+/// Control with some letters edits the line, as in any Mac text field, while there is one.
 pub fn encode_from_command_line(code: i32, shift: bool, alt: bool, ctrl: bool, has_text: bool, has_selection: bool) -> Option<Vec<u8>> {
     if alt {
         return None;
@@ -98,9 +104,11 @@ pub fn encode_from_command_line(code: i32, shift: bool, alt: bool, ctrl: bool, h
     if !ctrl || shift {
         return None;
     }
+    let mac = cfg!(target_os = "macos");
     match u8::try_from(code).ok()? {
-        b'A' | b'Z' if has_text => None,
-        b'C' | b'X' if has_selection => None,
+        b'A' | b'B' | b'D' | b'E' | b'F' | b'H' | b'K' | b'T' | b'Y' if mac && has_text => None,
+        b'A' | b'Z' if !mac && has_text => None,
+        b'C' | b'X' if !mac && has_selection => None,
         c @ (b'A'..=b'Z' | b'[' | b'\\' | b']') => Some(vec![c - b'@']),
         b' ' | b'2' | b'@' | b'6' | b'^' | b'-' | b'_' | b'/' => encode_special(code, shift, alt, ctrl, false),
         _ => None,
@@ -132,7 +140,10 @@ mod tests {
         assert_eq!(encode_special(WXK_F5, false, false, false, false).unwrap(), b"\x1b[15~");
         assert_eq!(encode_special(WXK_F2, false, false, false, false).unwrap(), b"\x1bOQ");
         assert_eq!(encode_special(WXK_RETURN, false, false, false, false).unwrap(), b"\r");
+        #[cfg(windows)]
         assert_eq!(encode_special(WXK_RETURN, true, false, true, false).unwrap(), b"\x1b[13;28;13;1;24;1_\x1b[13;28;13;0;24;1_");
+        #[cfg(target_os = "macos")]
+        assert_eq!(encode_special(WXK_RETURN, true, false, false, false).unwrap(), b"\x1b\r");
         assert_eq!(encode_special(WXK_TAB, true, false, false, false).unwrap(), b"\x1b[Z");
         assert_eq!(encode_char('u', true, false), b"\x1bu");
         assert_eq!(encode_char('@', true, true), b"@");
@@ -144,11 +155,17 @@ mod tests {
         assert_eq!(ctrl('X', true, false).unwrap(), [0x18]);
         assert_eq!(ctrl('S', false, false).unwrap(), [0x13]);
         assert_eq!(ctrl('\\', false, false).unwrap(), [0x1c]);
-        assert_eq!(ctrl('X', true, true), None);
-        assert_eq!(ctrl('C', true, true), None);
         assert_eq!(ctrl('A', true, false), None);
         assert_eq!(ctrl('A', false, false).unwrap(), [0x01]);
-        assert_eq!(ctrl('Z', true, false), None);
+        if cfg!(target_os = "macos") {
+            assert_eq!(ctrl('C', true, true).unwrap(), [0x03]);
+            assert_eq!(ctrl('Z', true, false).unwrap(), [0x1a]);
+            assert_eq!(ctrl('E', true, false), None);
+        } else {
+            assert_eq!(ctrl('X', true, true), None);
+            assert_eq!(ctrl('C', true, true), None);
+            assert_eq!(ctrl('Z', true, false), None);
+        }
         assert_eq!(encode_from_command_line(WXK_F2, false, false, false, true, false).unwrap(), b"\x1bOQ");
         assert_eq!(encode_from_command_line(WXK_F10, false, false, false, false, false), None);
         assert_eq!(encode_from_command_line(WXK_F4, false, true, false, false, false), None);

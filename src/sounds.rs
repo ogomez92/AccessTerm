@@ -8,10 +8,11 @@ pub const WINDOWS_BEEP: &str = "";
 /// The setting's value for a silent bell.
 pub const NONE: &str = "none";
 
-/// The sounds folder: beside accessterm.exe, or, for a build run from the source tree, the
-/// one in the repository.
+/// The sounds folder: beside accessterm.exe (in the Mac app, among its resources), or, for a
+/// build run from the source tree, the one in the repository.
 pub fn folder() -> Option<PathBuf> {
-    let beside = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|dir| dir.join("sounds")));
+    let place = if cfg!(target_os = "macos") { "../Resources/sounds" } else { "sounds" };
+    let beside = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|dir| dir.join(place)));
     let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("sounds");
     beside.into_iter().chain(std::iter::once(source)).find(|dir| dir.is_dir())
 }
@@ -51,11 +52,7 @@ pub fn play(choice: &str) {
                 wxdragon::bell();
                 return;
             };
-            use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_FILENAME, SND_NODEFAULT};
-            let wide: Vec<u16> = path.as_os_str().to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
-            unsafe {
-                PlaySoundW(wide.as_ptr(), std::ptr::null_mut(), SND_FILENAME | SND_ASYNC | SND_NODEFAULT);
-            }
+            crate::platform::play_file(&path);
         }
     }
 }

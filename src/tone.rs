@@ -45,12 +45,9 @@ thread_local! {
 }
 
 pub fn play(indent: usize) {
-    use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
     let key = indent.min(32);
     let data: &'static [u8] = CACHE.with(|c| *c.borrow_mut().entry(key).or_insert_with(|| Box::leak(wav(key).into_boxed_slice())));
-    unsafe {
-        PlaySoundW(data.as_ptr() as *const u16, std::ptr::null_mut(), SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
-    }
+    crate::platform::play_wav(data);
 }
 
 #[cfg(test)]

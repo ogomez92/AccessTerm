@@ -155,6 +155,9 @@ impl Default for Settings {
 pub fn app_data_dir() -> PathBuf {
     static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     DIR.get_or_init(|| {
+        if cfg!(target_os = "macos") {
+            return mac_data_dir();
+        }
         let roaming = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("AccessTerm");
         let Some(beside) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(PathBuf::from)) else { return roaming };
         if !writable(&beside) {
@@ -168,6 +171,16 @@ pub fn app_data_dir() -> PathBuf {
         beside
     })
     .clone()
+}
+
+/// On the Mac an app does not write in its own folder: ~/Library/Application Support has one for
+/// it. Not "AccessTerm", which is the folder of the Mac app of that name.
+/// ACCESSTERM_DATA_DIR puts it elsewhere, for trying things without touching the real one.
+fn mac_data_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("ACCESSTERM_DATA_DIR") {
+        return PathBuf::from(dir);
+    }
+    std::env::home_dir().unwrap_or_else(std::env::temp_dir).join("Library/Application Support/AccessTerm Rust")
 }
 
 fn writable(dir: &std::path::Path) -> bool {

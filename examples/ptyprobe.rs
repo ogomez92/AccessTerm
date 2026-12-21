@@ -1,6 +1,7 @@
 //! Diagnostic: runs a shell through the pseudo console and prints exactly what comes back,
 //! escapes made visible. Usage: ptyprobe [command line] [text to type, \r for Return]
-#[path = "../src/pty.rs"]
+#[cfg_attr(windows, path = "../src/pty.rs")]
+#[cfg_attr(target_os = "macos", path = "../src/mac/pty.rs")]
 mod pty;
 use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};

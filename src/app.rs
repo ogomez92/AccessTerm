@@ -15,6 +15,7 @@ use wxdragon::widgets::WebView;
 
 use crate::keymap;
 use crate::narrator::Indentation;
+use crate::platform::{self, local_time, open_external};
 use crate::review;
 use crate::settings;
 use crate::settings_dialog::{self, REPEAT_CHOICES};
@@ -22,57 +23,64 @@ use crate::shell;
 use crate::speech;
 use crate::tab::{CursorUnit, Tab};
 
+/// The menu items' ids. wxWidgets keeps 5000 to 5999 for commands it knows, and on the Mac acts
+/// on them itself: About, Preferences and Exit go to the application's menu, and Undo, Cut, Copy
+/// and Select All to whatever has focus. Those have its ids there; nothing else may.
 mod id {
-    pub const NEW_WINDOW: i32 = 5001;
-    pub const NEW_TAB: i32 = 5002;
-    pub const CLOSE_TAB: i32 = 5003;
-    pub const CLOSE_WINDOW: i32 = 5004;
-    pub const EXIT: i32 = 5005;
-    pub const COPY: i32 = 5010;
-    pub const PASTE: i32 = 5011;
-    pub const SELECT_ALL: i32 = 5012;
-    pub const FIND: i32 = 5013;
-    pub const FIND_NEXT: i32 = 5014;
-    pub const FIND_PREVIOUS: i32 = 5015;
-    pub const COPY_ALL: i32 = 5016;
-    pub const FOCUS_TRANSCRIPT: i32 = 5020;
-    pub const FOCUS_COMMAND: i32 = 5021;
-    pub const GO_TO_END: i32 = 5023;
-    pub const PREVIOUS_COMMAND: i32 = 5024;
-    pub const NEXT_COMMAND: i32 = 5025;
-    pub const PREVIOUS_MESSAGE: i32 = 5027;
-    pub const NEXT_MESSAGE: i32 = 5022;
-    pub const COPY_OUTPUT: i32 = 5026;
-    pub const SPEAK_OUTPUT: i32 = 5028;
-    pub const VI_MODE: i32 = 5029;
-    pub const TRACK_CURSOR: i32 = 5030;
-    pub const SPEAK_SYMBOLS: i32 = 5031;
-    pub const SPEAK_BELL: i32 = 5032;
-    pub const INDENT_OFF: i32 = 5033;
-    pub const INDENT_TONES: i32 = 5034;
-    pub const INDENT_SPOKEN: i32 = 5035;
-    pub const ANNOUNCE_COLORS: i32 = 5036;
-    pub const READ_WORD: i32 = 5040;
-    pub const READ_CHARACTER: i32 = 5041;
-    pub const REPEAT_LAST: i32 = 5042;
-    pub const READ_CURSOR_LINE: i32 = 5043;
-    pub const INTERRUPT: i32 = 5050;
-    pub const SEND_ESCAPE: i32 = 5051;
-    pub const SEND_SHIFT_TAB: i32 = 5052;
-    pub const NEXT_TAB: i32 = 5060;
-    pub const PREVIOUS_TAB: i32 = 5061;
-    pub const HELP: i32 = 5070;
-    pub const ABOUT: i32 = 5071;
-    pub const SETTINGS: i32 = 5072;
-    pub const CLEAR_TRANSCRIPT: i32 = 5073;
-    pub const REVIEW_OUTPUT: i32 = 5074;
-    pub const REMOTE_ACCESS: i32 = 5075;
+    pub const NEW_WINDOW: i32 = 6001;
+    pub const NEW_TAB: i32 = 6002;
+    pub const CLOSE_TAB: i32 = 6003;
+    pub const CLOSE_WINDOW: i32 = 6004;
+    pub const EXIT: i32 = if cfg!(target_os = "macos") { 5006 } else { 6005 };
+    #[cfg(target_os = "macos")]
+    pub const CUT: i32 = 5031;
+    #[cfg(target_os = "macos")]
+    pub const UNDO: i32 = 5007;
+    pub const COPY: i32 = if cfg!(target_os = "macos") { 5032 } else { 6010 };
+    pub const PASTE: i32 = 6011;
+    pub const SELECT_ALL: i32 = if cfg!(target_os = "macos") { 5037 } else { 6012 };
+    pub const FIND: i32 = 6013;
+    pub const FIND_NEXT: i32 = 6017;
+    pub const FIND_PREVIOUS: i32 = 6015;
+    pub const COPY_ALL: i32 = 6016;
+    pub const FOCUS_TRANSCRIPT: i32 = 6020;
+    pub const FOCUS_COMMAND: i32 = 6021;
+    pub const GO_TO_END: i32 = 6023;
+    pub const PREVIOUS_COMMAND: i32 = 6024;
+    pub const NEXT_COMMAND: i32 = 6025;
+    pub const PREVIOUS_MESSAGE: i32 = 6027;
+    pub const NEXT_MESSAGE: i32 = 6018;
+    pub const COPY_OUTPUT: i32 = 6026;
+    pub const SPEAK_OUTPUT: i32 = 6028;
+    pub const VI_MODE: i32 = 6029;
+    pub const TRACK_CURSOR: i32 = 6030;
+    pub const SPEAK_SYMBOLS: i32 = 6031;
+    pub const SPEAK_BELL: i32 = 6032;
+    pub const INDENT_OFF: i32 = 6033;
+    pub const INDENT_TONES: i32 = 6034;
+    pub const INDENT_SPOKEN: i32 = 6035;
+    pub const ANNOUNCE_COLORS: i32 = 6036;
+    pub const READ_WORD: i32 = 6040;
+    pub const READ_CHARACTER: i32 = 6041;
+    pub const REPEAT_LAST: i32 = 6042;
+    pub const READ_CURSOR_LINE: i32 = 6043;
+    pub const INTERRUPT: i32 = 6050;
+    pub const SEND_ESCAPE: i32 = 6051;
+    pub const SEND_SHIFT_TAB: i32 = 6052;
+    pub const NEXT_TAB: i32 = 6060;
+    pub const PREVIOUS_TAB: i32 = 6061;
+    pub const HELP: i32 = 6070;
+    pub const ABOUT: i32 = if cfg!(target_os = "macos") { 5014 } else { 6071 };
+    pub const SETTINGS: i32 = if cfg!(target_os = "macos") { 5022 } else { 6072 };
+    pub const CLEAR_TRANSCRIPT: i32 = 6073;
+    pub const REVIEW_OUTPUT: i32 = 6074;
+    pub const REMOTE_ACCESS: i32 = 6075;
     /// Read Recent Line: RECENT_BASE + n, n from 1 to 10.
-    pub const RECENT_BASE: i32 = 5300;
+    pub const RECENT_BASE: i32 = 6300;
     /// Count Repeated Symbols: REPEAT_BASE + threshold.
-    pub const REPEAT_BASE: i32 = 5100;
+    pub const REPEAT_BASE: i32 = 6100;
     /// Shell choices: SHELL_BASE + index into available_shells.
-    pub const SHELL_BASE: i32 = 5200;
+    pub const SHELL_BASE: i32 = 6200;
 }
 
 pub struct TermWindow {
@@ -108,6 +116,10 @@ thread_local! {
 pub fn start(launch: crate::launch::Launch) {
     if let Some(app) = wxdragon::get_app_instance() {
         app.set_exit_on_frame_delete(false);
+        // For the application's menu: Hide AccessTerm, Quit AccessTerm.
+        if cfg!(target_os = "macos") {
+            app.set_app_display_name("AccessTerm");
+        }
     }
     FIRST_LAUNCH.with(|l| *l.borrow_mut() = Some(launch));
     open_window(None);
@@ -130,9 +142,7 @@ fn bring_to_front(window: &TermWindow) {
     }
     window.frame.show(true);
     window.frame.raise();
-    unsafe {
-        windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow(window.hwnd as _);
-    }
+    platform::bring_to_front(window.hwnd);
 }
 
 /// Work for all windows together, run from whichever window's timer comes first: launches
@@ -170,13 +180,7 @@ fn global_tick() {
         if let Some(window) = front_window() {
             for _ in 0..new_tabs.min(5) {
                 // A tab opened from a browser does not take focus from whoever is here.
-                let focused = focused_hwnd();
-                window.add_tab(None);
-                if !focused.is_null() {
-                    unsafe {
-                        windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus(focused);
-                    }
-                }
+                platform::keeping_focus(|| window.add_tab(None));
             }
         }
     }
@@ -189,6 +193,9 @@ fn global_tick() {
 /// Bindings), so it is built again whenever they change.
 fn build_menu_bar() -> MenuBar {
     let k = keymap::menu_label;
+    // On the Mac the Edit menu's items are what make the usual keys work, and F3 is the system's.
+    let mac = cfg!(target_os = "macos");
+    let find_keys = if mac { ["Find &Next\tCtrl+G", "Find &Previous\tCtrl+Shift+G"] } else { ["Find &Next (F3 in the transcript)", "Find &Previous (Shift+F3 in the transcript)"] };
     let file = Menu::builder()
         .append_item(id::NEW_WINDOW, &k("new_window", "New &Window"), "Open another terminal window")
         .append_item(id::NEW_TAB, &k("new_tab", "New &Tab"), "Open another terminal in this window")
@@ -198,18 +205,21 @@ fn build_menu_bar() -> MenuBar {
         .append_separator()
         .append_item(id::SETTINGS, &k("settings", "&Settings..."), "Change how AccessTerm speaks and behaves, and its keys")
         .append_separator()
-        .append_item(id::EXIT, "E&xit", "Quit AccessTerm")
+        .append_item(id::EXIT, if cfg!(target_os = "macos") { "Quit AccessTerm\tCtrl+Q" } else { "E&xit" }, "Quit AccessTerm")
         .build();
 
     let find = Menu::builder()
         .append_item(id::FIND, &k("find", "&Find..."), "Find text in the transcript")
-        .append_item(id::FIND_NEXT, "Find &Next (F3 in the transcript)", "")
-        .append_item(id::FIND_PREVIOUS, "Find &Previous (Shift+F3 in the transcript)", "")
+        .append_item(id::FIND_NEXT, find_keys[0], "")
+        .append_item(id::FIND_PREVIOUS, find_keys[1], "")
         .build();
-    let edit = Menu::builder()
-        .append_item(id::COPY, "&Copy (Ctrl+C)", "Copy the selection")
+    let edit = Menu::builder();
+    #[cfg(target_os = "macos")]
+    let edit = edit.append_item(id::UNDO, "Undo\tCtrl+Z", "").append_separator().append_item(id::CUT, "Cut\tCtrl+X", "");
+    let edit = edit
+        .append_item(id::COPY, if mac { "&Copy\tCtrl+C" } else { "&Copy (Ctrl+C)" }, "Copy the selection")
         .append_item(id::PASTE, &k("paste", "&Paste"), "Paste into the command line, or to the program")
-        .append_item(id::SELECT_ALL, "Select &All (Ctrl+A)", "")
+        .append_item(id::SELECT_ALL, if mac { "Select &All\tCtrl+A" } else { "Select &All (Ctrl+A)" }, "")
         .append_separator()
         .build();
     edit.append_submenu(find, "F&ind", "");
@@ -400,7 +410,9 @@ pub fn open_window(from: Option<std::path::PathBuf>) -> Rc<TermWindow> {
     if count == 0 {
         window.frame.centre();
     }
-    window.frame.show(true);
+    if !crate::is_window_test() {
+        window.frame.show(true);
+    }
     speech::set_window(hwnd);
     refresh_checks(&window);
     if let Some(tab) = window.active_tab() {
@@ -483,8 +495,7 @@ impl TermWindow {
     fn tick(&self) {
         global_tick();
         if self.focus_pending.get() {
-            let foreground = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() } as isize;
-            if foreground == self.hwnd {
+            if platform::is_foreground(self.hwnd) {
                 self.focus_pending.set(false);
                 self.with_active(|t| t.focus_default());
             }
@@ -521,14 +532,17 @@ impl TermWindow {
             id::CLOSE_TAB => self.close_active_tab(),
             id::CLOSE_WINDOW => self.frame.close(false),
             id::EXIT => quit(),
-            id::COPY => copy_focused(),
+            id::COPY => platform::copy_focused(),
+            // The menu bar is there for the Mac's dialogs too: what they have focus in gets it.
+            #[cfg(target_os = "macos")]
+            id::PASTE if !platform::is_foreground(self.hwnd) => platform::paste_focused(),
             id::PASTE => self.with_active(|t| t.paste()),
-            id::SELECT_ALL => select_all_focused(),
+            id::SELECT_ALL => platform::select_all_focused(),
             id::FIND => self.find_dialog(),
             id::FIND_NEXT | id::FIND_PREVIOUS => self.with_active(|t| {
                 let text = t.find_text.clone();
                 if text.is_empty() {
-                    t.announcer.announce_now("Nothing to find yet. Ctrl+Shift+F to find.", crate::announcer::Priority::High);
+                    t.announcer.announce_now(&format!("Nothing to find yet. {} to find.", keymap::hint("find")), crate::announcer::Priority::High);
                 } else {
                     t.find(&text, menu_id == id::FIND_NEXT);
                 }
@@ -682,6 +696,7 @@ impl TermWindow {
         let dialog = TextEntryDialog::builder(&self.frame, "Find in transcript:", "Find")
             .with_default_value(&current)
             .build();
+        platform::name_controls(dialog.get_handle());
         if dialog.show_modal() == ID_OK {
             if let Some(text) = dialog.get_value() {
                 if !text.is_empty() {
@@ -796,33 +811,13 @@ fn quit() {
     }
 }
 
-/// Edit > Copy and Select All act on whichever text control has focus.
-fn focused_hwnd() -> windows_sys::Win32::Foundation::HWND {
-    unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus() }
-}
-
-fn copy_focused() {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_COPY};
-    unsafe {
-        SendMessageW(focused_hwnd(), WM_COPY, 0, 0);
-    }
-}
-
-fn select_all_focused() {
-    use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
-    const EM_SETSEL: u32 = 0x00B1;
-    unsafe {
-        SendMessageW(focused_hwnd(), EM_SETSEL, 0, -1);
-    }
-}
-
 /// The manual, in a read-only text field that reads like the transcript does.
 fn show_help(parent: &Frame) {
     let dialog = Dialog::builder(parent, "AccessTerm Help").with_size(800, 600).build();
     let sizer = BoxSizer::builder(Orientation::Vertical).build();
     let label = StaticText::builder(&dialog).with_label("&Help").build();
     let text = TextCtrl::builder(&dialog)
-        .with_value(&crate::HELP_TEXT.replace('\n', "\r\n"))
+        .with_value(&crate::HELP_TEXT.replace('\n', platform::LINE_BREAK))
         .with_style(TextCtrlStyle::MultiLine | TextCtrlStyle::ReadOnly | TextCtrlStyle::Rich2)
         .build();
     let close = Button::builder(&dialog).with_id(ID_CANCEL).with_label("&Close").build();
@@ -832,14 +827,16 @@ fn show_help(parent: &Frame) {
     dialog.set_sizer(sizer, true);
     text.set_insertion_point(0);
     text.set_focus();
+    platform::name_controls(dialog.get_handle());
     dialog.show_modal();
     dialog.destroy();
 }
 
 fn show_about(parent: &Frame) {
     let message = format!(
-        "AccessTerm {} for Windows\n\nA terminal built for screen reader users.\nSpeaking through: {}\nShell for new tabs: {}",
+        "AccessTerm {} for {}\n\nA terminal built for screen reader users.\nSpeaking through: {}\nShell for new tabs: {}",
         shell::VERSION,
+        platform::SYSTEM_NAME,
         speech::backend_name(),
         shell::shell_command().display_name,
     );
@@ -891,6 +888,20 @@ pub fn transcript_selftest() {
         app.exit_main_loop();
     }
     frame.destroy();
+}
+
+/// Diagnostic, run when ACCESSTERM_SELFTEST_WINDOW names a script (see mac/window_test.rs).
+#[cfg(target_os = "macos")]
+pub fn window_selftest(script: std::path::PathBuf) {
+    start(crate::launch::Launch::default());
+    let Some(window) = windows().into_iter().next() else { return };
+    let frame = window.frame;
+    crate::window_test::run(
+        script,
+        frame,
+        move |id| window.menu(id),
+        || windows().first().and_then(|w| w.active_tab()).map(|t| t.borrow().describe()).unwrap_or_else(|| "no terminal".into()),
+    );
 }
 
 // -- Output review --------------------------------------------------------------------------
@@ -1026,23 +1037,6 @@ fn is_external(url: &str) -> bool {
     ["http://", "https://", "ftp://", "mailto:"].iter().any(|scheme| lower.starts_with(scheme))
 }
 
-fn open_external(url: &str) {
-    use windows_sys::Win32::UI::Shell::ShellExecuteW;
-    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
-    let (verb, target) = (wide("open"), wide(url));
-    unsafe {
-        ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), target.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL);
-    }
-}
-
-fn local_time() -> String {
-    use windows_sys::Win32::System::SystemInformation::GetLocalTime;
-    let mut t = unsafe { std::mem::zeroed() };
-    unsafe { GetLocalTime(&mut t) };
-    format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond)
-}
-
 thread_local! {
     static SELFTEST_FILE: RefCell<Option<std::path::PathBuf>> = const { RefCell::new(None) };
 }
@@ -1092,6 +1086,7 @@ pub fn review_selftest() {
 /// Diagnostic, run when ACCESSTERM_SELFTEST_SETTINGS names a file: opens File > Settings,
 /// writes every control in it (class and text, the hidden tabs' too) to that file, and
 /// closes it with Cancel, so nothing is saved.
+#[cfg(windows)]
 pub fn settings_selftest() {
     let path = std::env::var_os("ACCESSTERM_SELFTEST_SETTINGS").map(std::path::PathBuf::from);
     SELFTEST_FILE.with(|f| *f.borrow_mut() = path);

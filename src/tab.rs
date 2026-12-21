@@ -22,8 +22,10 @@ use std::time::{Duration, Instant};
 use wxdragon::prelude::*;
 
 use crate::announcer::{Announcer, LineNews, Priority, prepare_speech};
+use crate::keymap;
 use crate::keys;
 use crate::narrator::{Indentation, ScreenFrame, ScreenNarrator, screen_cursor, symbols_spoken_all, trim_ws};
+use crate::platform;
 use crate::pty::{Pty, PtyEvent};
 use crate::richedit::RichText;
 use crate::session::{CommandBlock, Session, SessionEvent, TerminalUpdate};
@@ -241,7 +243,7 @@ impl Tab {
         let font = Font::builder()
             .with_family(FontFamily::Modern)
             .with_point_size(11)
-            .with_face_name("Consolas")
+            .with_face_name(platform::FONT)
             .build();
         if let Some(font) = font {
             transcript_ctrl.set_font(&font);
@@ -255,6 +257,9 @@ impl Tab {
         sizer.add(&pane, 0, SizerFlag::Expand | SizerFlag::All, 6);
         panel.set_sizer(sizer, true);
 
+        platform::name_control(transcript_ctrl.get_handle(), "Transcript", false);
+        platform::name_control(input.get_handle(), "Command line", false);
+        platform::name_control(pane.get_handle(), "Program input", true);
         let rich = RichText::new(transcript_ctrl.get_handle());
 
         let command = match &launch.shell {
@@ -262,7 +267,7 @@ impl Tab {
             None => shell::shell_command(),
         };
         let start_dir = launch.dir.clone().unwrap_or_else(shell::home_dir);
-        let history = if command.kind == ShellKind::PowerShell { shell::load_history() } else { Vec::new() };
+        let history = shell::load_history(command.kind);
         let pty_events = Arc::new(Mutex::new(VecDeque::new()));
 
         let tab = Rc::new(RefCell::new(Tab {
@@ -323,12 +328,13 @@ impl Tab {
             let mut t = tab.borrow_mut();
             let folder = launch.dir.as_ref().map(|d| format!(" Folder: {}.", d.display())).unwrap_or_default();
             t.append_external(&[format!(
-                "AccessTerm ready. Shell: {}.{folder} Ctrl+1 transcript, Ctrl+2 command line.",
-                command.display_name
+                "AccessTerm ready. Shell: {}.{folder} {} transcript, {} command line.",
+                command.display_name,
+                keymap::hint("focus_transcript"),
+                keymap::hint("focus_command")
             )]);
             let sink_events = pty_events.clone();
-            let environment =
-                if command.kind == ShellKind::Cmd { shell::with_cmd_prompt(shell::environment()) } else { shell::environment() };
+            let environment = shell::environment_for(command.kind);
             let spawned = Pty::spawn(
                 &command.command_line,
                 &environment,
@@ -378,10 +384,14 @@ impl Tab {
         let w = weak.clone();
         t.input.on_key_down(move |event| {
             let handled = match &event {
-                WindowEventData::Keyboard(k) => with_tab(&w, |tab| {
-                    tab.input_key_down(k.get_key_code().unwrap_or(0), k.shift_down(), k.alt_down(), k.control_down())
-                })
-                .unwrap_or(false),
+                WindowEventData::Keyboard(k) => {
+                    let m = platform::modifiers(&k.event);
+                    !m.command
+                        && with_tab(&w, |tab| {
+                            tab.input_key_down(k.get_key_code().unwrap_or(0), m.shift, m.alt, m.ctrl)
+                        })
+                        .unwrap_or(false)
+                }
                 _ => false,
             };
             event.skip(!handled);
@@ -389,14 +399,27 @@ impl Tab {
         let w = weak.clone();
         t.input.on_char(move |event| {
             let handled = match &event {
-                WindowEventData::Keyboard(k) => with_tab(&w, |tab| {
-                    let code = k.get_unicode_key().filter(|&c| c > 0).or(k.get_key_code()).unwrap_or(0);
-                    tab.input_char(code, k.alt_down(), k.control_down())
-                })
-                .unwrap_or(false),
+                WindowEventData::Keyboard(k) => {
+                    let m = platform::modifiers(&k.event);
+                    !m.command
+                        && with_tab(&w, |tab| {
+                            let code = k.get_unicode_key().filter(|&c| c > 0).or(k.get_key_code()).unwrap_or(0);
+                            tab.input_char(code, m.alt, m.ctrl)
+                        })
+                        .unwrap_or(false)
+                }
                 _ => false,
             };
             event.skip(!handled);
+        });
+        let w = weak.clone();
+        t.input.on_set_focus(move |event| {
+            if let Some(tab) = w.upgrade() {
+                if let Ok(tab) = tab.try_borrow() {
+                    platform::type_literally(tab.input.get_handle());
+                }
+            }
+            event.skip(true);
         });
         let w = weak.clone();
         t.input.on_text_updated(move |_| {
@@ -406,10 +429,14 @@ impl Tab {
         let w = weak.clone();
         t.pane.on_key_down(move |event| {
             let handled = match &event {
-                WindowEventData::Keyboard(k) => with_tab(&w, |tab| {
-                    tab.pane_key_down(k.get_key_code().unwrap_or(0), k.shift_down(), k.alt_down(), k.control_down())
-                })
-                .unwrap_or(false),
+                WindowEventData::Keyboard(k) => {
+                    let m = platform::modifiers(&k.event);
+                    !m.command
+                        && with_tab(&w, |tab| {
+                            tab.pane_key_down(k.get_key_code().unwrap_or(0), m.shift, m.alt, m.ctrl)
+                        })
+                        .unwrap_or(false)
+                }
                 _ => false,
             };
             event.skip(!handled);
@@ -417,11 +444,15 @@ impl Tab {
         let w = weak.clone();
         t.pane.on_char(move |event| {
             let handled = match &event {
-                WindowEventData::Keyboard(k) => with_tab(&w, |tab| {
-                    let code = k.get_unicode_key().filter(|&c| c > 0).or(k.get_key_code()).unwrap_or(0);
-                    tab.pane_char(code, k.alt_down(), k.control_down())
-                })
-                .unwrap_or(false),
+                WindowEventData::Keyboard(k) => {
+                    let m = platform::modifiers(&k.event);
+                    !m.command
+                        && with_tab(&w, |tab| {
+                            let code = k.get_unicode_key().filter(|&c| c > 0).or(k.get_key_code()).unwrap_or(0);
+                            tab.pane_char(code, m.alt, m.ctrl)
+                        })
+                        .unwrap_or(false)
+                }
                 _ => false,
             };
             event.skip(!handled);
@@ -430,10 +461,14 @@ impl Tab {
         let w = weak.clone();
         t.transcript_ctrl.on_key_down(move |event| {
             let handled = match &event {
-                WindowEventData::Keyboard(k) => with_tab(&w, |tab| {
-                    tab.transcript_key_down(k.get_key_code().unwrap_or(0), k.shift_down(), k.alt_down(), k.control_down())
-                })
-                .unwrap_or(false),
+                WindowEventData::Keyboard(k) => {
+                    let m = platform::modifiers(&k.event);
+                    !m.command
+                        && with_tab(&w, |tab| {
+                            tab.transcript_key_down(k.get_key_code().unwrap_or(0), m.shift, m.alt, m.ctrl)
+                        })
+                        .unwrap_or(false)
+                }
                 _ => false,
             };
             event.skip(!handled);
@@ -441,11 +476,15 @@ impl Tab {
         let w = weak.clone();
         t.transcript_ctrl.on_char(move |event| {
             let handled = match &event {
-                WindowEventData::Keyboard(k) => with_tab(&w, |tab| {
-                    let code = k.get_unicode_key().filter(|&c| c > 0).unwrap_or(0);
-                    tab.transcript_char(code, k.alt_down(), k.control_down())
-                })
-                .unwrap_or(false),
+                WindowEventData::Keyboard(k) => {
+                    let m = platform::modifiers(&k.event);
+                    !m.command
+                        && with_tab(&w, |tab| {
+                            let code = k.get_unicode_key().filter(|&c| c > 0).unwrap_or(0);
+                            tab.transcript_char(code, m.alt, m.ctrl)
+                        })
+                        .unwrap_or(false)
+                }
                 _ => false,
             };
             event.skip(!handled);
@@ -469,9 +508,7 @@ impl Tab {
     /// in front. Only one terminal is listened to at a time; a background one records in
     /// silence, and its bell is the one voice it keeps.
     pub fn is_key_window(&self) -> bool {
-        use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
-        let foreground = unsafe { GetForegroundWindow() } as isize;
-        self.selected && foreground == self.frame_hwnd
+        self.selected && platform::is_foreground(self.frame_hwnd)
     }
 
     pub fn focus_default(&self) {
@@ -480,6 +517,26 @@ impl Tab {
         } else {
             self.input.set_focus();
         }
+    }
+
+    /// What the terminal holds, for the test of the window.
+    #[cfg(target_os = "macos")]
+    pub fn describe(&self) -> String {
+        let (start, end) = self.rich.selection();
+        let shown = self.transcript_ctrl.get_value();
+        let units: Vec<u16> = shown.encode_utf16().collect();
+        let line = units[..start.min(units.len())].iter().filter(|&&u| u == 10).count();
+        let tail: Vec<&str> = shown.lines().collect();
+        format!(
+            "command line: {:?} at {}{}\ncaret: line {line} of {}, {start}..{end}: {:?}\nin step: {}\nend of what is shown:\n  | {}",
+            self.input.get_value(),
+            self.input.get_insertion_point(),
+            if self.screen_lines.is_some() { ", in a full-screen program" } else { "" },
+            tail.len(),
+            tail.get(line).unwrap_or(&""),
+            units.len() == self.rich.len(),
+            tail[tail.len().saturating_sub(6)..].join("\n  | ")
+        )
     }
 
     // -- The heartbeat --------------------------------------------------------------------
@@ -667,7 +724,7 @@ impl Tab {
     /// Command Prompt, which has no markers, whatever is reading keys (the prompt itself
     /// reads lines).
     pub fn program_running(&self) -> bool {
-        if self.session.has_command_markers() { self.session.program_is_running() } else { self.shell_kind == ShellKind::Cmd }
+        if self.session.has_command_markers() { self.session.program_is_running() } else { self.shell_kind.prompt_reads_lines() }
     }
 
     /// Whether a program, not the shell's prompt, is reading what is typed now. At PowerShell
@@ -685,7 +742,11 @@ impl Tab {
             return false;
         }
         let Some(pty) = &self.pty else { return false };
-        crate::console_mode::input_mode(pty.pid) == Some(crate::console_mode::InputMode::Keys)
+        #[cfg(windows)]
+        let console = pty.pid;
+        #[cfg(target_os = "macos")]
+        let console = pty.terminal();
+        crate::console_mode::input_mode(console) == Some(crate::console_mode::InputMode::Keys)
     }
 
     /// A digit typed on an empty command line goes straight to a program reading single keys,
@@ -745,7 +806,9 @@ impl Tab {
         if self.exited {
             return true;
         }
-        if (ctrl && !alt && !shift && code == 'V' as i32) || (shift && !ctrl && code == WXK_INSERT) {
+        // On the Mac pasting is Command-V, the menu's, and Control-V is the program's.
+        let paste_chord = ctrl && !alt && !shift && code == 'V' as i32 && cfg!(windows);
+        if paste_chord || (shift && !ctrl && code == WXK_INSERT) {
             self.paste();
             return true;
         }
@@ -988,7 +1051,7 @@ impl Tab {
     /// Tab. At the shell's prompt the shell completes the line and hands it back (see the
     /// integration); the caret goes to the shell too, so completion happens where it is.
     fn complete(&mut self) {
-        if !self.local_history() || self.shell_kind != ShellKind::PowerShell {
+        if !self.local_history() || !self.shell_kind.hands_back_lines() {
             // Anything else -- a program, a remote shell -- gets the Tab itself, after what is
             // typed here.
             self.send_to_shell(&[0x09]);
@@ -1022,7 +1085,7 @@ impl Tab {
             bytes.extend_from_slice(b"\x1b[D");
         }
         bytes.push(0x09);
-        if self.local_history() && self.shell_kind == ShellKind::PowerShell {
+        if self.local_history() && self.shell_kind.hands_back_lines() {
             self.send_bytes(&bytes);
             self.completion_in_flight = Some(text.to_string());
             self.completion_deadline = Some(Instant::now() + Duration::from_secs(2));
@@ -1119,25 +1182,7 @@ impl Tab {
     fn save_as_script(&self, ended: &str) -> Option<String> {
         let sequence = PASTE_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         let dir = paste_folder()?;
-        let (file, command) = match self.shell_kind {
-            ShellKind::PowerShell => {
-                let file = dir.join(format!("paste-{sequence}.ps1"));
-                let quoted = file.to_string_lossy().replace('\'', "''");
-                (file, format!("Invoke-Expression (Get-Content -Raw -LiteralPath '{quoted}')"))
-            }
-            ShellKind::Cmd => {
-                let file = dir.join(format!("paste-{sequence}.cmd"));
-                let command = format!("call \"{}\"", file.to_string_lossy());
-                (file, command)
-            }
-            ShellKind::Other => return None,
-        };
-        let contents = if self.shell_kind == ShellKind::Cmd { ended.replace('\n', "\r\n") } else { ended.to_string() };
-        let mut bytes = Vec::new();
-        if self.shell_kind == ShellKind::PowerShell {
-            bytes.extend_from_slice("\u{FEFF}".as_bytes());
-        }
-        bytes.extend_from_slice(contents.as_bytes());
+        let (file, bytes, command) = shell::paste_script(self.shell_kind, dir, sequence, ended)?;
         // A new file only: never one already there.
         let written = std::fs::OpenOptions::new().write(true).create_new(true).open(&file).and_then(|mut f| {
             use std::io::Write;
@@ -1187,7 +1232,8 @@ impl Tab {
             self.send_to_shell(&bytes);
             return true;
         }
-        let bytes = keys::encode_char(ch, alt, ctrl);
+        // Option is how @ and # are typed on some Mac keyboards: the character is what was meant.
+        let bytes = keys::encode_char(ch, alt && cfg!(windows), ctrl);
         self.send_to_shell(&bytes);
         true
     }
@@ -1198,7 +1244,7 @@ impl Tab {
         if code == WXK_F3 && !ctrl && !alt {
             let text = self.find_text.clone();
             if text.is_empty() {
-                self.announcer.announce_now("Nothing to find yet. Ctrl+Shift+F to find.", Priority::High);
+                self.announcer.announce_now(&format!("Nothing to find yet. {} to find.", keymap::hint("find")), Priority::High);
             } else {
                 self.find(&text, !shift);
             }
@@ -1215,6 +1261,8 @@ impl Tab {
     /// Typing in the transcript is typing a command: the key goes to the command line (or
     /// the program), and focus with it.
     fn transcript_char(&mut self, code: i32, alt: bool, ctrl: bool) -> bool {
+        // Option types characters on a Mac: @ and # on some keyboards.
+        let alt = alt && cfg!(windows);
         // Enter, Ctrl+Enter, Backspace and Escape edit nothing here, and a read-only rich edit
         // answers each with the system beep: they stop here. Tab is left for moving focus.
         if matches!(code, 0x0d | 0x0a | 0x08 | 0x1b) && !alt {
@@ -1451,13 +1499,13 @@ impl Tab {
             self.announcer.announce_now("No output to copy", Priority::High);
             return;
         }
-        let text = lines[start..end].join("\r\n") + "\r\n";
+        let text = lines[start..end].join(platform::LINE_BREAK) + platform::LINE_BREAK;
         let count = end - start;
         self.copy_to_clipboard(&text, &format!("Copied output, {count} {}", if count == 1 { "line" } else { "lines" }));
     }
 
     pub fn copy_all(&mut self) {
-        let text = self.session.transcript.lines.join("\r\n");
+        let text = self.session.transcript.lines.join(platform::LINE_BREAK);
         self.copy_to_clipboard(&text, "Copied entire transcript");
     }
 
@@ -1974,7 +2022,7 @@ impl Tab {
         self.tell_remote(&[message.clone()]);
         self.input.enable(false);
         if self.is_key_window() {
-            self.announcer.announce_now(&format!("{message}. Ctrl+Shift+W closes this tab."), Priority::High);
+            self.announcer.announce_now(&format!("{message}. {} closes this tab.", keymap::hint("close_tab")), Priority::High);
         } else {
             let name = self.title.clone();
             self.announcer.announce_now(&format!("Shell exited in {name}"), Priority::High);

@@ -869,7 +869,7 @@ impl Session {
         let screen_top = trimmed + top;
         let abs_cursor = screen_top + self.terminal.cursor_y();
 
-        if trimmed < self.last_trimmed || top < self.last_top {
+        if trimmed < self.last_trimmed || screen_top < self.last_trimmed + self.last_top {
             self.resync_rows(abs_cursor);
         }
         self.last_trimmed = trimmed;
@@ -1743,6 +1743,33 @@ mod conpty_tests {
         bytes.extend_from_slice(b"\x1b[HPS> ");
         feed(&mut s, &bytes);
         assert_eq!(s.transcript.lines, vec!["PS> echo hi", "hi", "PS> cls", "PS> "]);
+    }
+
+    /// clear, on a Mac or Linux: the scrollback is erased first, then the screen. What was on
+    /// the screen has been read, and is not read again for having fewer rows above it.
+    #[test]
+    fn erasing_the_scrollback_repeats_nothing() {
+        let mut s = Session::new(40, 4);
+        let feed = |s: &mut Session, b: &[u8]| {
+            s.data_received(b);
+            s.update_due = None;
+            s.publish_update(false);
+        };
+        feed(&mut s, b"$ seq 5\r\n1\r\n2\r\n3\r\n4\r\n5\r\n$ clear");
+        let before = s.transcript.lines.clone();
+        assert_eq!(before.len(), 7);
+        feed(&mut s, b"\r\n\x1b[3J\x1b[H\x1b[2J");
+        assert_eq!(s.transcript.lines, before);
+        feed(&mut s, b"$ echo hi\r\nhi\r\n$ ");
+        assert_eq!(s.transcript.lines[7..], ["$ echo hi", "hi", "$ "]);
+
+        // Erased with the screen left as it is: what is on it stays the same lines.
+        feed(&mut s, b"1\r\n2\r\n3\r\n4\r\n$ ");
+        let before = s.transcript.lines.clone();
+        feed(&mut s, b"\x1b[3Jls\r\nfile\r\n$ ");
+        let mut after = before[..before.len() - 1].to_vec();
+        after.extend(["$ ls", "file", "$ "].map(String::from));
+        assert_eq!(s.transcript.lines, after);
     }
 
     /// Clearing empties the transcript; what comes after it is read as new lines, and the

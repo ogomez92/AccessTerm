@@ -192,6 +192,9 @@ fn file_url_path(url: &str) -> Option<String> {
         i += 1;
     }
     let decoded = String::from_utf8(bytes).ok()?;
+    if cfg!(not(windows)) {
+        return Some(decoded);
+    }
     // "/C:/Users/x": a drive. A Linux path (WSL's) names nothing Windows can start in.
     let windows = decoded.strip_prefix('/').filter(|p| p.as_bytes().get(1) == Some(&b':'))?;
     Some(windows.replace('/', "\\"))
@@ -725,8 +728,8 @@ impl Grid {
                 }
             }
             3 => {
-                // Erase the scrollback. The buffer is renumbered under the session, which
-                // notices by the screen top moving up.
+                // Erase the scrollback. Its rows count as recycled, so those on the screen keep
+                // their numbers, and the session its place.
                 if !self.alt_active {
                     let b = &mut self.normal;
                     let drop = b.y_base;
@@ -734,7 +737,7 @@ impl Grid {
                         b.lines.pop_front();
                     }
                     b.y_base = 0;
-                    self.dirty_from = None;
+                    self.total_trimmed += drop;
                 }
             }
             _ => {}
@@ -1380,13 +1383,22 @@ mod tests {
                 .filter_map(|e| if let VtEvent::Directory(d) = e { Some(d) } else { None })
                 .collect::<Vec<_>>()
         };
+        #[cfg(target_os = "macos")]
+        {
+            // The zsh integration's report; other shells' own, percent-encoded.
+            assert_eq!(folders(b"\x1b]9;9;/Users/me/a;b\x07% "), ["/Users/me/a;b"]);
+            assert_eq!(folders(b"\x1b]7;file://mini.local/Users/me/My%20Files\x07"), ["/Users/me/My Files"]);
+        }
         // PowerShell's prompt, with BEL; cmd's PROMPT, with ST; a semicolon in the path.
         assert_eq!(folders(b"\x1b]9;9;C:\\Users\\me\x07PS> "), [r"C:\Users\me"]);
         assert_eq!(folders(b"\x1b]9;9;C:\\a;b\x1b\\C:\\a;b>"), [r"C:\a;b"]);
         assert_eq!(folders(b"\x1b]9;9;\"C:\\quoted\"\x07"), [r"C:\quoted"]);
         // OSC 7, percent-encoded; a Linux path names nothing to start in.
-        assert_eq!(folders(b"\x1b]7;file://host/C:/My%20Files/x\x07"), [r"C:\My Files\x"]);
-        assert!(folders(b"\x1b]7;file://host/home/me\x07").is_empty());
+        #[cfg(windows)]
+        {
+            assert_eq!(folders(b"\x1b]7;file://host/C:/My%20Files/x\x07"), [r"C:\My Files\x"]);
+            assert!(folders(b"\x1b]7;file://host/home/me\x07").is_empty());
+        }
         // Other OSC 9s are notifications.
         assert!(folders(b"\x1b]9;Build done\x07").is_empty());
         assert!(folders(b"\x1b]9;4;1;50\x07").is_empty());

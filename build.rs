@@ -6,6 +6,9 @@ fn main() {
             .expect("unable to embed manifest");
     }
     println!("cargo:rerun-if-changed=build.rs");
+    if std::env::var("CARGO_CFG_WINDOWS").is_err() {
+        return;
+    }
     println!("cargo:rerun-if-changed=vendor/nvda/nvdaControllerClient.dll");
 
     // OUT_DIR is target/<profile>/build/<crate>-<hash>/out, or since cargo 1.9x

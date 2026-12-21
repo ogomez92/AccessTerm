@@ -118,11 +118,26 @@ impl Drop for Slot {
 /// IPv6, listens on IPv6 alone.
 fn bind_exclusive(address: &SocketAddr) -> std::io::Result<TcpListener> {
     use socket2::{Domain, Protocol, Socket, Type};
-    use std::os::windows::io::AsRawSocket;
     let socket = Socket::new(Domain::for_address(*address), Type::STREAM, Some(Protocol::TCP))?;
     if address.is_ipv6() {
         socket.set_only_v6(true)?;
     }
+    exclusive(&socket)?;
+    socket.bind(&(*address).into())?;
+    socket.listen(64)?;
+    Ok(socket.into())
+}
+
+/// Away from Windows a port is exclusive as it is. What needs saying is that connections of a
+/// copy just closed, still winding down, are no reason not to listen.
+#[cfg(not(windows))]
+fn exclusive(socket: &socket2::Socket) -> std::io::Result<()> {
+    socket.set_reuse_address(true)
+}
+
+#[cfg(windows)]
+fn exclusive(socket: &socket2::Socket) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawSocket;
     let on: i32 = 1;
     let result = unsafe {
         windows_sys::Win32::Networking::WinSock::setsockopt(
@@ -136,9 +151,7 @@ fn bind_exclusive(address: &SocketAddr) -> std::io::Result<TcpListener> {
     if result != 0 {
         return Err(std::io::Error::last_os_error());
     }
-    socket.bind(&(*address).into())?;
-    socket.listen(64)?;
-    Ok(socket.into())
+    Ok(())
 }
 
 fn current_config() -> Option<Arc<Config>> {

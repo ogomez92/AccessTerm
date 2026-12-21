@@ -1,12 +1,23 @@
 //! The computer's network adapters and their addresses, so remote access listens only on the
 //! ones chosen: a VPN such as Tailscale by default, never every interface at once.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv6Addr};
 
+#[cfg(target_os = "macos")]
+#[path = "../mac/adapters.rs"]
+mod mac_adapters;
+#[cfg(target_os = "macos")]
+pub use mac_adapters::adapters;
+
+#[cfg(windows)]
+use std::net::Ipv4Addr;
+#[cfg(windows)]
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST, GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH,
 };
+#[cfg(windows)]
 use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+#[cfg(windows)]
 use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -77,6 +88,7 @@ pub fn is_tailscale_address(address: &IpAddr) -> bool {
     }
 }
 
+#[cfg(windows)]
 fn wide_to_string(p: *const u16) -> String {
     if p.is_null() {
         return String::new();
@@ -91,6 +103,7 @@ fn wide_to_string(p: *const u16) -> String {
 }
 
 /// Every adapter Windows knows, connected or not.
+#[cfg(windows)]
 pub fn adapters() -> Vec<Adapter> {
     let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
     let mut size: u32 = 16 * 1024;
